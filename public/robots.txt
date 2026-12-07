@@ -1,0 +1,11 @@
+User-agent: *
+Allow: /
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /my-trips
+Disallow: /profile
+Disallow: /verify-email
+Disallow: /reset-password
+Disallow: /auth/
+
+Sitemap: https://yatranest-7e0c5.web.app/sitemap.xml

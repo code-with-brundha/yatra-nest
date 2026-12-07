@@ -1,0 +1,1970 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Deny all reads and writes by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Hardened Global Helpers
+    // ---------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isEmailVerified() && (
+        ('admin' in request.auth.token && request.auth.token.admin == true) ||
+        ('role' in request.auth.token && request.auth.token.role == 'admin') ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
+        )
+      );
+    }
+
+    function isStringList(arr, maxLen) {
+      return arr is list &&
+        arr.size() <= maxLen &&
+        (arr.size() == 0 || arr[0] is string);
+    }
+
+    function isNonNegNumber(val, maxVal) {
+      return (val is int || val is float) && val >= 0 && val <= maxVal;
+    }
+
+    // ---------------------------------------------------------
+    // Validation Blueprints (Phases 1-4)
+    // ---------------------------------------------------------
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'fullName',
+          'email',
+          'phone',
+          'role',
+          'emailVerified',
+          'accountStatus',
+          'welcomeEmailStatus',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'fullName',
+          'email',
+          'phone',
+          'role',
+          'emailVerified',
+          'accountStatus',
+          'welcomeEmailStatus',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.phone is string && data.phone.size() <= 30 &&
+        data.role in ['customer', 'admin'] &&
+        data.emailVerified is bool &&
+        data.accountStatus in ['unverified', 'active', 'suspended'] &&
+        data.welcomeEmailStatus in ['pending', 'sent', 'failed'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidState(data) {
+      return data.keys().hasAll([
+          'stateId',
+          'stateName',
+          'stateSlug',
+          'stateDescription',
+          'stateImage',
+          'isActive',
+          'isSampleSeed',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'stateId',
+          'stateName',
+          'stateSlug',
+          'stateDescription',
+          'stateImage',
+          'isActive',
+          'isSampleSeed',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.stateId) &&
+        data.stateName is string && data.stateName.size() >= 1 && data.stateName.size() <= 120 &&
+        data.stateSlug is string && data.stateSlug.size() >= 1 && data.stateSlug.size() <= 120 &&
+        data.stateDescription is string && data.stateDescription.size() >= 1 && data.stateDescription.size() <= 2000 &&
+        data.stateImage is string && data.stateImage.size() <= 1000 &&
+        data.isActive is bool &&
+        data.isSampleSeed is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCity(data) {
+      return data.keys().hasAll([
+          'cityId',
+          'cityName',
+          'citySlug',
+          'stateId',
+          'stateName',
+          'description',
+          'isActive',
+          'isSampleSeed',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'cityId',
+          'cityName',
+          'citySlug',
+          'stateId',
+          'stateName',
+          'description',
+          'isActive',
+          'isSampleSeed',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.cityId) &&
+        data.cityName is string && data.cityName.size() >= 1 && data.cityName.size() <= 120 &&
+        data.citySlug is string && data.citySlug.size() >= 1 && data.citySlug.size() <= 120 &&
+        isValidId(data.stateId) &&
+        data.stateName is string && data.stateName.size() >= 1 && data.stateName.size() <= 120 &&
+        data.description is string && data.description.size() >= 1 && data.description.size() <= 2000 &&
+        data.isActive is bool &&
+        data.isSampleSeed is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLocationMap(loc) {
+      return loc is map &&
+        loc.keys().hasAll(['region', 'districtOrArea', 'nearestHub']) &&
+        loc.keys().hasOnly(['region', 'districtOrArea', 'nearestHub']) &&
+        loc.region is string && loc.region.size() <= 120 &&
+        loc.districtOrArea is string && loc.districtOrArea.size() <= 120 &&
+        loc.nearestHub is string && loc.nearestHub.size() <= 160;
+    }
+
+    function isValidDestination(data) {
+      return data.keys().hasAll([
+          'destinationId',
+          'destinationName',
+          'slug',
+          'stateId',
+          'stateName',
+          'cityId',
+          'cityName',
+          'shortDescription',
+          'fullDescription',
+          'coverImage',
+          'galleryImages',
+          'destinationType',
+          'bestTimeToVisit',
+          'recommendedDuration',
+          'highlights',
+          'activities',
+          'popularAttractions',
+          'travelTips',
+          'location',
+          'isFeatured',
+          'isPublished',
+          'isSampleSeed',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'destinationId',
+          'destinationName',
+          'slug',
+          'stateId',
+          'stateName',
+          'cityId',
+          'cityName',
+          'shortDescription',
+          'fullDescription',
+          'coverImage',
+          'galleryImages',
+          'destinationType',
+          'bestTimeToVisit',
+          'recommendedDuration',
+          'highlights',
+          'activities',
+          'popularAttractions',
+          'travelTips',
+          'location',
+          'isFeatured',
+          'isPublished',
+          'isSampleSeed',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.destinationId) &&
+        data.destinationName is string && data.destinationName.size() >= 1 && data.destinationName.size() <= 140 &&
+        data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 140 &&
+        isValidId(data.stateId) &&
+        data.stateName is string && data.stateName.size() >= 1 && data.stateName.size() <= 120 &&
+        isValidId(data.cityId) &&
+        data.cityName is string && data.cityName.size() >= 1 && data.cityName.size() <= 120 &&
+        data.shortDescription is string && data.shortDescription.size() >= 1 && data.shortDescription.size() <= 500 &&
+        data.fullDescription is string && data.fullDescription.size() >= 1 && data.fullDescription.size() <= 5000 &&
+        data.coverImage is string && data.coverImage.size() <= 1000 &&
+        isStringList(data.galleryImages, 12) &&
+        data.destinationType is string && data.destinationType.size() >= 1 && data.destinationType.size() <= 80 &&
+        data.bestTimeToVisit is string && data.bestTimeToVisit.size() >= 1 && data.bestTimeToVisit.size() <= 120 &&
+        data.recommendedDuration is string && data.recommendedDuration.size() >= 1 && data.recommendedDuration.size() <= 80 &&
+        isStringList(data.highlights, 12) &&
+        isStringList(data.activities, 15) &&
+        isStringList(data.popularAttractions, 15) &&
+        isStringList(data.travelTips, 12) &&
+        isValidLocationMap(data.location) &&
+        data.isFeatured is bool &&
+        data.isPublished is bool &&
+        data.isSampleSeed is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDurationOptions(arr) {
+      return arr is list &&
+        arr.size() >= 1 &&
+        arr.size() <= 10 &&
+        arr[0] is map &&
+        arr[0].keys().hasAll(['days', 'nights']) &&
+        arr[0].keys().hasOnly(['days', 'nights']) &&
+        arr[0].days is int && arr[0].days >= 1 && arr[0].days <= 60 &&
+        arr[0].nights is int && arr[0].nights >= 0 && arr[0].nights <= 60;
+    }
+
+    function isValidOptionalNonNegativePrice(val) {
+      return val == null || isNonNegNumber(val, 10000000);
+    }
+
+    function isValidPackagePricing(p) {
+      return p is map &&
+        p.keys().hasAll([
+          'currency',
+          'pricingType',
+          'basePrice',
+          'additionalTravellerPrice',
+          'childPrice',
+          'priceIncludesTaxes'
+        ]) &&
+        p.keys().hasOnly([
+          'currency',
+          'pricingType',
+          'basePrice',
+          'additionalTravellerPrice',
+          'childPrice',
+          'priceIncludesTaxes'
+        ]) &&
+        p.currency == 'INR' &&
+        p.pricingType in ['per_person', 'per_package'] &&
+        (p.basePrice == null || ((p.basePrice is int || p.basePrice is float) && p.basePrice > 0 && p.basePrice <= 10000000)) &&
+        isValidOptionalNonNegativePrice(p.additionalTravellerPrice) &&
+        isValidOptionalNonNegativePrice(p.childPrice) &&
+        p.priceIncludesTaxes is bool;
+    }
+
+    function isValidPackageAccommodation(a) {
+      return a is map &&
+        a.keys().hasAll(['type', 'description', 'included']) &&
+        a.keys().hasOnly(['type', 'description', 'included']) &&
+        a.type in ['standard', 'premium', 'luxury'] &&
+        a.description is string && a.description.size() <= 1000 &&
+        a.included is bool;
+    }
+
+    function isValidPackageMeals(m) {
+      return m is map &&
+        m.keys().hasAll(['included', 'description']) &&
+        m.keys().hasOnly(['included', 'description']) &&
+        m.included is bool &&
+        m.description is string && m.description.size() <= 1000;
+    }
+
+    function isValidPackageTransport(t) {
+      return t is map &&
+        t.keys().hasAll(['availableOptions', 'pickupIncluded', 'dropIncluded', 'description']) &&
+        t.keys().hasOnly(['availableOptions', 'pickupIncluded', 'dropIncluded', 'description']) &&
+        t.availableOptions is list &&
+        t.availableOptions.size() >= 1 &&
+        t.availableOptions.size() <= 2 &&
+        t.availableOptions.hasOnly(['shared', 'private']) &&
+        t.pickupIncluded is bool &&
+        t.dropIncluded is bool &&
+        t.description is string && t.description.size() <= 1000;
+    }
+
+    function isValidPackageSightseeing(s) {
+      return s is map &&
+        s.keys().hasAll(['included', 'description', 'attractions']) &&
+        s.keys().hasOnly(['included', 'description', 'attractions']) &&
+        s.included is bool &&
+        s.description is string && s.description.size() <= 1000 &&
+        isStringList(s.attractions, 25);
+    }
+
+    function isValidPackageAvailability(av) {
+      return av is map &&
+        av.keys().hasAll(['isAvailable', 'availableFrom', 'availableUntil', 'availableDates', 'maxTravellers']) &&
+        av.keys().hasOnly(['isAvailable', 'availableFrom', 'availableUntil', 'availableDates', 'maxTravellers']) &&
+        av.isAvailable is bool &&
+        (av.availableFrom == null || (av.availableFrom is string && av.availableFrom.size() <= 30)) &&
+        (av.availableUntil == null || (av.availableUntil is string && av.availableUntil.size() <= 30)) &&
+        isStringList(av.availableDates, 60) &&
+        av.maxTravellers is int && av.maxTravellers >= 1 && av.maxTravellers <= 100;
+    }
+
+    function isValidPackage(data) {
+      return data.keys().hasAll([
+          'packageId',
+          'packageName',
+          'slug',
+          'destinationId',
+          'destinationName',
+          'destinationSlug',
+          'stateId',
+          'stateName',
+          'tier',
+          'shortDescription',
+          'fullDescription',
+          'coverImage',
+          'galleryImages',
+          'durationOptions',
+          'pricing',
+          'accommodation',
+          'meals',
+          'transport',
+          'sightseeing',
+          'additionalInclusions',
+          'exclusions',
+          'travelConditions',
+          'importantNotes',
+          'availability',
+          'isFeatured',
+          'isPublished',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'packageId',
+          'packageName',
+          'slug',
+          'destinationId',
+          'destinationName',
+          'destinationSlug',
+          'stateId',
+          'stateName',
+          'tier',
+          'shortDescription',
+          'fullDescription',
+          'coverImage',
+          'galleryImages',
+          'durationOptions',
+          'pricing',
+          'accommodation',
+          'meals',
+          'transport',
+          'sightseeing',
+          'additionalInclusions',
+          'exclusions',
+          'travelConditions',
+          'importantNotes',
+          'availability',
+          'isFeatured',
+          'isPublished',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.packageId) &&
+        data.packageName is string && data.packageName.size() >= 1 && data.packageName.size() <= 140 &&
+        data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 140 &&
+        isValidId(data.destinationId) &&
+        data.destinationName is string && data.destinationName.size() >= 1 && data.destinationName.size() <= 140 &&
+        data.destinationSlug is string && data.destinationSlug.size() >= 1 && data.destinationSlug.size() <= 140 &&
+        isValidId(data.stateId) &&
+        data.stateName is string && data.stateName.size() >= 1 && data.stateName.size() <= 120 &&
+        data.tier in ['standard', 'premium', 'luxury'] &&
+        data.shortDescription is string && data.shortDescription.size() >= 1 && data.shortDescription.size() <= 500 &&
+        data.fullDescription is string && data.fullDescription.size() >= 1 && data.fullDescription.size() <= 5000 &&
+        data.coverImage is string && data.coverImage.size() <= 1000 &&
+        isStringList(data.galleryImages, 12) &&
+        isValidDurationOptions(data.durationOptions) &&
+        isValidPackagePricing(data.pricing) &&
+        isValidPackageAccommodation(data.accommodation) &&
+        isValidPackageMeals(data.meals) &&
+        isValidPackageTransport(data.transport) &&
+        isValidPackageSightseeing(data.sightseeing) &&
+        isStringList(data.additionalInclusions, 20) &&
+        isStringList(data.exclusions, 20) &&
+        isStringList(data.travelConditions, 15) &&
+        data.importantNotes is string && data.importantNotes.size() <= 2000 &&
+        isValidPackageAvailability(data.availability) &&
+        data.isFeatured is bool &&
+        data.isPublished is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPackageEnquiry(data) {
+      return data.keys().hasAll([
+          'enquiryId',
+          'referenceCode',
+          'userId',
+          'packageId',
+          'packageName',
+          'packageSlug',
+          'packageTier',
+          'destinationId',
+          'destinationName',
+          'stateName',
+          'customerName',
+          'customerEmail',
+          'customerPhone',
+          'preferredTravelDate',
+          'preferredDuration',
+          'transportPreference',
+          'adultsCount',
+          'childrenCount',
+          'travellersCount',
+          'additionalRequirements',
+          'displayedEstimateSummary',
+          'status',
+          'adminNotes',
+          'adminResponse',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'enquiryId',
+          'referenceCode',
+          'userId',
+          'packageId',
+          'packageName',
+          'packageSlug',
+          'packageTier',
+          'destinationId',
+          'destinationName',
+          'stateName',
+          'customerName',
+          'customerEmail',
+          'customerPhone',
+          'preferredTravelDate',
+          'preferredDuration',
+          'transportPreference',
+          'adultsCount',
+          'childrenCount',
+          'travellersCount',
+          'additionalRequirements',
+          'displayedEstimateSummary',
+          'status',
+          'adminNotes',
+          'adminResponse',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.enquiryId) &&
+        data.referenceCode is string && data.referenceCode.size() >= 4 && data.referenceCode.size() <= 40 &&
+        isValidId(data.userId) &&
+        isValidId(data.packageId) &&
+        data.packageName is string && data.packageName.size() >= 1 && data.packageName.size() <= 140 &&
+        data.packageSlug is string && data.packageSlug.size() >= 1 && data.packageSlug.size() <= 140 &&
+        data.packageTier in ['standard', 'premium', 'luxury'] &&
+        isValidId(data.destinationId) &&
+        data.destinationName is string && data.destinationName.size() >= 1 && data.destinationName.size() <= 140 &&
+        data.stateName is string && data.stateName.size() >= 1 && data.stateName.size() <= 120 &&
+        data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120 &&
+        data.customerEmail is string && data.customerEmail.size() >= 3 && data.customerEmail.size() <= 254 &&
+        data.customerPhone is string && data.customerPhone.size() >= 7 && data.customerPhone.size() <= 30 &&
+        data.preferredTravelDate is string && data.preferredTravelDate.size() >= 8 && data.preferredTravelDate.size() <= 30 &&
+        data.preferredDuration is string && data.preferredDuration.size() >= 1 && data.preferredDuration.size() <= 80 &&
+        data.transportPreference in ['shared', 'private'] &&
+        data.adultsCount is int && data.adultsCount >= 1 && data.adultsCount <= 100 &&
+        data.childrenCount is int && data.childrenCount >= 0 && data.childrenCount <= 100 &&
+        data.travellersCount is int && data.travellersCount == data.adultsCount + data.childrenCount && data.travellersCount >= 1 && data.travellersCount <= 100 &&
+        data.additionalRequirements is string && data.additionalRequirements.size() <= 2000 &&
+        data.displayedEstimateSummary is string && data.displayedEstimateSummary.size() <= 300 &&
+        data.status in ['pending', 'under_review', 'responded', 'closed'] &&
+        data.adminNotes is string && data.adminNotes.size() <= 2000 &&
+        data.adminResponse is string && data.adminResponse.size() <= 2000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // ---------------------------------------------------------
+    // Validation Blueprints (Phase 5: Bookings, Itineraries, Logs)
+    // ---------------------------------------------------------
+    function isValidEmergencyContact(ec) {
+      return ec is map &&
+        ec.keys().hasAll(['name', 'phone', 'relation']) &&
+        ec.keys().hasOnly(['name', 'phone', 'relation']) &&
+        ec.name is string && ec.name.size() <= 120 &&
+        ec.phone is string && ec.phone.size() <= 30 &&
+        ec.relation is string && ec.relation.size() <= 60;
+    }
+
+    function isValidInitialEstimate(est) {
+      return est is map &&
+        est.keys().hasAll(['hasPrice', 'amount', 'priceIncludesTaxes', 'summaryText']) &&
+        est.keys().hasOnly(['hasPrice', 'amount', 'priceIncludesTaxes', 'summaryText']) &&
+        est.hasPrice is bool &&
+        (est.amount == null || isNonNegNumber(est.amount, 100000000)) &&
+        est.priceIncludesTaxes is bool &&
+        est.summaryText is string && est.summaryText.size() <= 300;
+    }
+
+    function isValidProposalBreakdown(b) {
+      return b is map &&
+        b.keys().hasAll([
+          'accommodationCost',
+          'transportationCost',
+          'mealCost',
+          'sightseeingCost',
+          'activityCost',
+          'additionalCharges',
+          'taxes',
+          'discount'
+        ]) &&
+        b.keys().hasOnly([
+          'accommodationCost',
+          'transportationCost',
+          'mealCost',
+          'sightseeingCost',
+          'activityCost',
+          'additionalCharges',
+          'taxes',
+          'discount'
+        ]) &&
+        isNonNegNumber(b.accommodationCost, 50000000) &&
+        isNonNegNumber(b.transportationCost, 50000000) &&
+        isNonNegNumber(b.mealCost, 50000000) &&
+        isNonNegNumber(b.sightseeingCost, 50000000) &&
+        isNonNegNumber(b.activityCost, 50000000) &&
+        isNonNegNumber(b.additionalCharges, 50000000) &&
+        isNonNegNumber(b.taxes, 50000000) &&
+        isNonNegNumber(b.discount, 50000000);
+    }
+
+    function isValidBookingProposal(p) {
+      return p is map &&
+        p.keys().hasAll([
+          'version',
+          'breakdown',
+          'totalAmount',
+          'currency',
+          'inclusions',
+          'exclusions',
+          'importantTerms',
+          'expiresAt',
+          'expiresAtMs',
+          'messageToCustomer',
+          'sentAtIso',
+          'sentByUid',
+          'customerDecision',
+          'customerDecisionNote',
+          'decidedAtIso',
+          'decidedByUid'
+        ]) &&
+        p.keys().hasOnly([
+          'version',
+          'breakdown',
+          'totalAmount',
+          'currency',
+          'inclusions',
+          'exclusions',
+          'importantTerms',
+          'expiresAt',
+          'expiresAtMs',
+          'messageToCustomer',
+          'sentAtIso',
+          'sentByUid',
+          'customerDecision',
+          'customerDecisionNote',
+          'decidedAtIso',
+          'decidedByUid'
+        ]) &&
+        p.version is int && p.version >= 1 && p.version <= 50 &&
+        isValidProposalBreakdown(p.breakdown) &&
+        isNonNegNumber(p.totalAmount, 100000000) &&
+        p.totalAmount > 0 &&
+        p.currency == 'INR' &&
+        isStringList(p.inclusions, 25) &&
+        isStringList(p.exclusions, 25) &&
+        p.importantTerms is string && p.importantTerms.size() <= 3000 &&
+        p.expiresAt is string && p.expiresAt.size() >= 8 && p.expiresAt.size() <= 30 &&
+        p.expiresAtMs is int && p.expiresAtMs > 0 &&
+        p.messageToCustomer is string && p.messageToCustomer.size() <= 2000 &&
+        p.sentAtIso is string && p.sentAtIso.size() >= 10 && p.sentAtIso.size() <= 50 &&
+        isValidId(p.sentByUid) &&
+        p.customerDecision in ['pending', 'approved', 'changes_requested', 'declined', 'superseded', 'expired'] &&
+        p.customerDecisionNote is string && p.customerDecisionNote.size() <= 2000 &&
+        (p.decidedAtIso == null || (p.decidedAtIso is string && p.decidedAtIso.size() <= 50)) &&
+        (p.decidedByUid == null || isValidId(p.decidedByUid));
+    }
+
+    function isValidCancellationRequest(c) {
+      return c is map &&
+        c.keys().hasAll([
+          'reason',
+          'additionalComments',
+          'requestedAtIso',
+          'requestedByUid',
+          'adminDecision',
+          'adminResponse',
+          'cancellationFeeInr',
+          'cancellationTerms',
+          'processedAtIso',
+          'processedByUid'
+        ]) &&
+        c.keys().hasOnly([
+          'reason',
+          'additionalComments',
+          'requestedAtIso',
+          'requestedByUid',
+          'adminDecision',
+          'adminResponse',
+          'cancellationFeeInr',
+          'cancellationTerms',
+          'processedAtIso',
+          'processedByUid'
+        ]) &&
+        c.reason is string && c.reason.size() >= 3 && c.reason.size() <= 300 &&
+        c.additionalComments is string && c.additionalComments.size() <= 2000 &&
+        c.requestedAtIso is string && c.requestedAtIso.size() >= 10 && c.requestedAtIso.size() <= 50 &&
+        isValidId(c.requestedByUid) &&
+        c.adminDecision in ['pending', 'approved', 'rejected'] &&
+        c.adminResponse is string && c.adminResponse.size() <= 2000 &&
+        (c.cancellationFeeInr == null || isNonNegNumber(c.cancellationFeeInr, 50000000)) &&
+        c.cancellationTerms is string && c.cancellationTerms.size() <= 2000 &&
+        (c.processedAtIso == null || (c.processedAtIso is string && c.processedAtIso.size() <= 50)) &&
+        (c.processedByUid == null || isValidId(c.processedByUid));
+    }
+
+    function isValidBooking(data) {
+      return data.keys().hasAll([
+          'bookingId',
+          'bookingReference',
+          'userId',
+          'customerName',
+          'customerEmail',
+          'customerPhone',
+          'additionalTravellers',
+          'emergencyContact',
+          'packageId',
+          'packageName',
+          'packageSlug',
+          'packageTier',
+          'destinationId',
+          'destinationName',
+          'stateName',
+          'departureCity',
+          'travelDate',
+          'returnDate',
+          'duration',
+          'adultsCount',
+          'childrenCount',
+          'travellersCount',
+          'transportPreference',
+          'accommodationPreference',
+          'specialRequirements',
+          'dietaryPreferences',
+          'accessibilityRequirements',
+          'enquiryId',
+          'initialEstimate',
+          'finalQuotedAmount',
+          'customerApprovedAmount',
+          'currency',
+          'proposalVersion',
+          'activeProposal',
+          'proposalHistory',
+          'status',
+          'customerApprovalStatus',
+          'customerChangeOrDeclineReason',
+          'cancellationRequest',
+          'rejectionReason',
+          'itineraryId',
+          'adminNotes',
+          'timeline',
+          'createdAt',
+          'updatedAt',
+          'confirmedAt',
+          'cancelledAt'
+        ]) &&
+        data.keys().hasOnly([
+          'bookingId',
+          'bookingReference',
+          'userId',
+          'customerName',
+          'customerEmail',
+          'customerPhone',
+          'additionalTravellers',
+          'emergencyContact',
+          'packageId',
+          'packageName',
+          'packageSlug',
+          'packageTier',
+          'destinationId',
+          'destinationName',
+          'stateName',
+          'departureCity',
+          'travelDate',
+          'returnDate',
+          'duration',
+          'adultsCount',
+          'childrenCount',
+          'travellersCount',
+          'transportPreference',
+          'accommodationPreference',
+          'specialRequirements',
+          'dietaryPreferences',
+          'accessibilityRequirements',
+          'enquiryId',
+          'initialEstimate',
+          'finalQuotedAmount',
+          'customerApprovedAmount',
+          'currency',
+          'proposalVersion',
+          'activeProposal',
+          'proposalHistory',
+          'status',
+          'customerApprovalStatus',
+          'customerChangeOrDeclineReason',
+          'cancellationRequest',
+          'rejectionReason',
+          'itineraryId',
+          'adminNotes',
+          'timeline',
+          'createdAt',
+          'updatedAt',
+          'confirmedAt',
+          'cancelledAt'
+        ]) &&
+        isValidId(data.bookingId) &&
+        data.bookingReference is string &&
+        data.bookingReference.size() >= 14 &&
+        data.bookingReference.size() <= 32 &&
+        data.bookingReference.matches('^YN-BKG-20[2-9][0-9]-[0-9]{5}$') &&
+        isValidId(data.userId) &&
+        data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120 &&
+        data.customerEmail is string && data.customerEmail.size() >= 3 && data.customerEmail.size() <= 254 &&
+        data.customerPhone is string && data.customerPhone.size() >= 7 && data.customerPhone.size() <= 30 &&
+        data.additionalTravellers is list && data.additionalTravellers.size() <= 25 &&
+        (data.additionalTravellers.size() == 0 || (data.additionalTravellers[0] is map && data.additionalTravellers[0].keys().hasOnly(['fullName', 'age', 'notes']))) &&
+        isValidEmergencyContact(data.emergencyContact) &&
+        isValidId(data.packageId) &&
+        data.packageName is string && data.packageName.size() >= 1 && data.packageName.size() <= 140 &&
+        data.packageSlug is string && data.packageSlug.size() >= 1 && data.packageSlug.size() <= 140 &&
+        data.packageTier in ['standard', 'premium', 'luxury'] &&
+        isValidId(data.destinationId) &&
+        data.destinationName is string && data.destinationName.size() >= 1 && data.destinationName.size() <= 140 &&
+        data.stateName is string && data.stateName.size() >= 1 && data.stateName.size() <= 120 &&
+        data.departureCity is string && data.departureCity.size() >= 1 && data.departureCity.size() <= 120 &&
+        data.travelDate is string && data.travelDate.size() >= 8 && data.travelDate.size() <= 30 &&
+        data.returnDate is string && data.returnDate.size() <= 30 &&
+        data.duration is string && data.duration.size() >= 1 && data.duration.size() <= 80 &&
+        data.adultsCount is int && data.adultsCount >= 1 && data.adultsCount <= 100 &&
+        data.childrenCount is int && data.childrenCount >= 0 && data.childrenCount <= 100 &&
+        data.travellersCount is int && data.travellersCount == data.adultsCount + data.childrenCount && data.travellersCount >= 1 && data.travellersCount <= 100 &&
+        data.transportPreference in ['shared', 'private'] &&
+        data.accommodationPreference is string && data.accommodationPreference.size() <= 500 &&
+        data.specialRequirements is string && data.specialRequirements.size() <= 2000 &&
+        data.dietaryPreferences is string && data.dietaryPreferences.size() <= 500 &&
+        data.accessibilityRequirements is string && data.accessibilityRequirements.size() <= 500 &&
+        (data.enquiryId == null || isValidId(data.enquiryId)) &&
+        isValidInitialEstimate(data.initialEstimate) &&
+        (data.finalQuotedAmount == null || isNonNegNumber(data.finalQuotedAmount, 100000000)) &&
+        (data.customerApprovedAmount == null || isNonNegNumber(data.customerApprovedAmount, 100000000)) &&
+        data.currency == 'INR' &&
+        data.proposalVersion is int && data.proposalVersion >= 0 && data.proposalVersion <= 50 &&
+        (data.activeProposal == null || isValidBookingProposal(data.activeProposal)) &&
+        data.proposalHistory is list && data.proposalHistory.size() <= 20 &&
+        (data.proposalHistory.size() == 0 || data.proposalHistory[0] is map) &&
+        data.status in [
+          'pending',
+          'under_review',
+          'proposal_sent',
+          'awaiting_customer_approval',
+          'changes_requested',
+          'confirmed',
+          'rejected',
+          'cancellation_requested',
+          'cancelled',
+          'expired'
+        ] &&
+        data.customerApprovalStatus in [
+          'not_applicable',
+          'pending',
+          'approved',
+          'changes_requested',
+          'declined',
+          'expired'
+        ] &&
+        data.customerChangeOrDeclineReason is string && data.customerChangeOrDeclineReason.size() <= 2000 &&
+        (data.cancellationRequest == null || isValidCancellationRequest(data.cancellationRequest)) &&
+        data.rejectionReason is string && data.rejectionReason.size() <= 2000 &&
+        (data.itineraryId == null || isValidId(data.itineraryId)) &&
+        data.adminNotes is string && data.adminNotes == '' &&
+        data.timeline is list && data.timeline.size() >= 1 && data.timeline.size() <= 50 &&
+        data.timeline[0] is map &&
+        data.timeline[0].keys().hasAll(['eventId', 'type', 'title', 'description', 'actorRole', 'timestampIso']) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        (data.confirmedAt == null || data.confirmedAt is timestamp) &&
+        (data.cancelledAt == null || data.cancelledAt is timestamp);
+    }
+
+    function isValidBookingAdminNotes(data) {
+      return data.keys().hasAll(['bookingId', 'notes', 'updatedByUid', 'updatedAt']) &&
+        data.keys().hasOnly(['bookingId', 'notes', 'updatedByUid', 'updatedAt']) &&
+        isValidId(data.bookingId) &&
+        data.notes is string && data.notes.size() <= 5000 &&
+        isValidId(data.updatedByUid) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidItinerary(data) {
+      return data.keys().hasAll([
+          'itineraryId',
+          'bookingId',
+          'bookingReference',
+          'userId',
+          'packageName',
+          'destinationName',
+          'summary',
+          'days',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'itineraryId',
+          'bookingId',
+          'bookingReference',
+          'userId',
+          'packageName',
+          'destinationName',
+          'summary',
+          'days',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.itineraryId) &&
+        isValidId(data.bookingId) &&
+        data.bookingReference is string && data.bookingReference.size() >= 4 && data.bookingReference.size() <= 32 &&
+        isValidId(data.userId) &&
+        data.packageName is string && data.packageName.size() >= 1 && data.packageName.size() <= 140 &&
+        data.destinationName is string && data.destinationName.size() >= 1 && data.destinationName.size() <= 140 &&
+        data.summary is string && data.summary.size() <= 2000 &&
+        data.days is list && data.days.size() <= 45 &&
+        (data.days.size() == 0 || (
+          data.days[0] is map &&
+          data.days[0].keys().hasAll(['dayId', 'dayNumber', 'date', 'title', 'description', 'location', 'activities', 'meals', 'transport', 'accommodation', 'notes']) &&
+          data.days[0].keys().hasOnly(['dayId', 'dayNumber', 'date', 'title', 'description', 'location', 'activities', 'meals', 'transport', 'accommodation', 'notes'])
+        )) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBookingEmailLog(data) {
+      return data.keys().hasAll([
+          'logId',
+          'bookingId',
+          'bookingReference',
+          'userId',
+          'eventType',
+          'idempotencyKey',
+          'recipientEmail',
+          'status',
+          'attempts',
+          'messageId',
+          'errorMessage',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'logId',
+          'bookingId',
+          'bookingReference',
+          'userId',
+          'eventType',
+          'idempotencyKey',
+          'recipientEmail',
+          'status',
+          'attempts',
+          'messageId',
+          'errorMessage',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+      isValidId(data.logId) &&
+        isValidId(data.bookingId) &&
+        data.bookingReference is string && data.bookingReference.size() >= 4 && data.bookingReference.size() <= 32 &&
+        isValidId(data.userId) &&
+        data.eventType in [
+          'booking_submitted',
+          'booking_received_admin',
+          'under_review',
+          'proposal_sent',
+          'proposal_revised',
+          'changes_requested',
+          'proposal_accepted',
+          'proposal_declined',
+          'booking_confirmed',
+          'booking_rejected',
+          'cancellation_requested',
+          'cancellation_approved',
+          'cancellation_rejected',
+          'itinerary_updated'
+        ] &&
+        data.idempotencyKey is string && data.idempotencyKey.size() >= 1 && data.idempotencyKey.size() <= 160 &&
+        data.recipientEmail is string && data.recipientEmail.size() >= 3 && data.recipientEmail.size() <= 254 &&
+        data.status in ['sent', 'failed'] &&
+        data.attempts is int && data.attempts >= 1 && data.attempts <= 50 &&
+        data.messageId is string && data.messageId.size() <= 200 &&
+        data.errorMessage is string && data.errorMessage.size() <= 500 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // ---------------------------------------------------------
+    // Validation Blueprints (Phase 6: Payments, Reviews, Offers, Notifications, Support, Wishlists)
+    // ---------------------------------------------------------
+    function isValidPayment(data) {
+      return data.keys().hasAll([
+          'paymentId',
+          'bookingId',
+          'bookingReference',
+          'userId',
+          'customerName',
+          'customerEmail',
+          'packageId',
+          'packageName',
+          'destinationName',
+          'gateway',
+          'razorpayOrderId',
+          'razorpayPaymentId',
+          'amountInr',
+          'discountInr',
+          'couponCode',
+          'currency',
+          'status',
+          'receiptNumber',
+          'refundId',
+          'refundAmountInr',
+          'refundReason',
+          'refundedAtIso',
+          'paidAtIso',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'paymentId',
+          'bookingId',
+          'bookingReference',
+          'userId',
+          'customerName',
+          'customerEmail',
+          'packageId',
+          'packageName',
+          'destinationName',
+          'gateway',
+          'razorpayOrderId',
+          'razorpayPaymentId',
+          'amountInr',
+          'discountInr',
+          'couponCode',
+          'currency',
+          'status',
+          'receiptNumber',
+          'refundId',
+          'refundAmountInr',
+          'refundReason',
+          'refundedAtIso',
+          'paidAtIso',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.paymentId) &&
+        isValidId(data.bookingId) &&
+        data.bookingReference is string && data.bookingReference.size() >= 4 && data.bookingReference.size() <= 32 &&
+        isValidId(data.userId) &&
+        data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120 &&
+        data.customerEmail is string && data.customerEmail.size() >= 3 && data.customerEmail.size() <= 254 &&
+        isValidId(data.packageId) &&
+        data.packageName is string && data.packageName.size() >= 1 && data.packageName.size() <= 140 &&
+        data.destinationName is string && data.destinationName.size() >= 1 && data.destinationName.size() <= 140 &&
+        data.gateway == 'razorpay' &&
+        data.razorpayOrderId is string && data.razorpayOrderId.size() >= 4 && data.razorpayOrderId.size() <= 80 &&
+        data.razorpayPaymentId is string && data.razorpayPaymentId.size() >= 4 && data.razorpayPaymentId.size() <= 80 &&
+        isNonNegNumber(data.amountInr, 100000000) && data.amountInr > 0 &&
+        isNonNegNumber(data.discountInr, 100000000) &&
+        data.couponCode is string && data.couponCode.size() <= 40 &&
+        data.currency == 'INR' &&
+        data.status in ['paid', 'refund_initiated', 'refunded', 'failed'] &&
+        data.receiptNumber is string && data.receiptNumber.size() >= 4 && data.receiptNumber.size() <= 40 &&
+        data.refundId is string && data.refundId.size() <= 80 &&
+        isNonNegNumber(data.refundAmountInr, 100000000) &&
+        data.refundReason is string && data.refundReason.size() <= 500 &&
+        data.refundedAtIso is string && data.refundedAtIso.size() <= 50 &&
+        data.paidAtIso is string && data.paidAtIso.size() >= 10 && data.paidAtIso.size() <= 50 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidReview(data) {
+      return data.keys().hasAll([
+          'reviewId',
+          'userId',
+          'authorName',
+          'bookingId',
+          'targetType',
+          'targetId',
+          'targetSlug',
+          'targetName',
+          'rating',
+          'title',
+          'comment',
+          'travelMonth',
+          'status',
+          'adminNote',
+          'isVerifiedBooking',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'reviewId',
+          'userId',
+          'authorName',
+          'bookingId',
+          'targetType',
+          'targetId',
+          'targetSlug',
+          'targetName',
+          'rating',
+          'title',
+          'comment',
+          'travelMonth',
+          'status',
+          'adminNote',
+          'isVerifiedBooking',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.reviewId) &&
+        isValidId(data.userId) &&
+        data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 120 &&
+        isValidId(data.bookingId) &&
+        data.targetType in ['package', 'destination'] &&
+        isValidId(data.targetId) &&
+        data.targetSlug is string && data.targetSlug.size() >= 1 && data.targetSlug.size() <= 140 &&
+        data.targetName is string && data.targetName.size() >= 1 && data.targetName.size() <= 140 &&
+        data.rating is int && data.rating >= 1 && data.rating <= 5 &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 140 &&
+        data.comment is string && data.comment.size() >= 10 && data.comment.size() <= 2000 &&
+        data.travelMonth is string && data.travelMonth.size() <= 40 &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        data.adminNote is string && data.adminNote.size() <= 500 &&
+        data.isVerifiedBooking is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOffer(data) {
+      return data.keys().hasAll([
+          'offerId',
+          'code',
+          'title',
+          'description',
+          'discountType',
+          'discountValue',
+          'minBookingAmount',
+          'maxDiscountInr',
+          'applicableTier',
+          'validFrom',
+          'validUntil',
+          'isActive',
+          'isFeatured',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'offerId',
+          'code',
+          'title',
+          'description',
+          'discountType',
+          'discountValue',
+          'minBookingAmount',
+          'maxDiscountInr',
+          'applicableTier',
+          'validFrom',
+          'validUntil',
+          'isActive',
+          'isFeatured',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.offerId) &&
+        data.code is string && data.code.size() >= 3 && data.code.size() <= 24 &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 140 &&
+        data.description is string && data.description.size() <= 600 &&
+        data.discountType in ['percentage', 'flat'] &&
+        isNonNegNumber(data.discountValue, 10000000) && data.discountValue > 0 &&
+        isNonNegNumber(data.minBookingAmount, 100000000) &&
+        isNonNegNumber(data.maxDiscountInr, 10000000) &&
+        data.applicableTier in ['all', 'standard', 'premium', 'luxury'] &&
+        data.validFrom is string && data.validFrom.size() >= 8 && data.validFrom.size() <= 30 &&
+        data.validUntil is string && data.validUntil.size() >= 8 && data.validUntil.size() <= 30 &&
+        data.isActive is bool &&
+        data.isFeatured is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll([
+          'notificationId',
+          'userId',
+          'type',
+          'title',
+          'message',
+          'link',
+          'isRead',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'notificationId',
+          'userId',
+          'type',
+          'title',
+          'message',
+          'link',
+          'isRead',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.notificationId) &&
+        isValidId(data.userId) &&
+        data.type in ['booking', 'payment', 'support', 'offer', 'system'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 600 &&
+        data.link is string && data.link.size() <= 240 &&
+        data.isRead is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidNotificationPreferences(data) {
+      return data.keys().hasAll([
+          'userId',
+          'emailBookingUpdates',
+          'emailPromotions',
+          'whatsappUpdates',
+          'inAppAlerts',
+          'preferredLanguage',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId',
+          'emailBookingUpdates',
+          'emailPromotions',
+          'whatsappUpdates',
+          'inAppAlerts',
+          'preferredLanguage',
+          'updatedAt'
+        ]) &&
+        isValidId(data.userId) &&
+        data.emailBookingUpdates is bool &&
+        data.emailPromotions is bool &&
+        data.whatsappUpdates is bool &&
+        data.inAppAlerts is bool &&
+        data.preferredLanguage in ['en', 'kn', 'hi'] &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSupportTicket(data) {
+      return data.keys().hasAll([
+          'ticketId',
+          'ticketNumber',
+          'userId',
+          'customerName',
+          'customerEmail',
+          'category',
+          'subject',
+          'message',
+          'bookingReference',
+          'status',
+          'adminResponse',
+          'respondedByUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ticketId',
+          'ticketNumber',
+          'userId',
+          'customerName',
+          'customerEmail',
+          'category',
+          'subject',
+          'message',
+          'bookingReference',
+          'status',
+          'adminResponse',
+          'respondedByUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ticketId) &&
+        data.ticketNumber is string && data.ticketNumber.size() >= 4 && data.ticketNumber.size() <= 40 &&
+        isValidId(data.userId) &&
+        data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120 &&
+        data.customerEmail is string && data.customerEmail.size() >= 3 && data.customerEmail.size() <= 254 &&
+        data.category in ['booking', 'payment', 'cancellation', 'package', 'technical', 'general'] &&
+        data.subject is string && data.subject.size() >= 2 && data.subject.size() <= 160 &&
+        data.message is string && data.message.size() >= 5 && data.message.size() <= 3000 &&
+        data.bookingReference is string && data.bookingReference.size() <= 40 &&
+        data.status in ['open', 'in_progress', 'resolved', 'closed'] &&
+        data.adminResponse is string && data.adminResponse.size() <= 3000 &&
+        data.respondedByUid is string && data.respondedByUid.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWishlistItem(data) {
+      return data.keys().hasAll([
+          'wishlistId',
+          'userId',
+          'itemType',
+          'itemId',
+          'slug',
+          'title',
+          'subtitle',
+          'image',
+          'stateName',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'wishlistId',
+          'userId',
+          'itemType',
+          'itemId',
+          'slug',
+          'title',
+          'subtitle',
+          'image',
+          'stateName',
+          'createdAt'
+        ]) &&
+        isValidId(data.wishlistId) &&
+        isValidId(data.userId) &&
+        data.itemType in ['destination', 'package'] &&
+        isValidId(data.itemId) &&
+        data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 140 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+        data.subtitle is string && data.subtitle.size() <= 200 &&
+        data.image is string && data.image.size() <= 1000 &&
+        data.stateName is string && data.stateName.size() <= 120 &&
+        data.createdAt is timestamp;
+    }
+
+    // ---------------------------------------------------------
+    // Collection: users
+    // ---------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == userId &&
+        incoming().role == 'customer' &&
+        incoming().welcomeEmailStatus == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (incoming().emailVerified == false && incoming().accountStatus == 'unverified') ||
+          (isEmailVerified() && incoming().emailVerified == true && incoming().accountStatus == 'active')
+        );
+
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            (
+              // Action 1: Customer edits permitted profile details only
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'updatedAt'])
+              ) ||
+              // Action 2: Post-verification activation sync (requires Firebase Auth JWT email_verified == true)
+              (
+                isEmailVerified() &&
+                existing().emailVerified == false &&
+                existing().accountStatus != 'suspended' &&
+                incoming().emailVerified == true &&
+                incoming().accountStatus == 'active' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['emailVerified', 'accountStatus', 'updatedAt'])
+              )
+            )
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // ---------------------------------------------------------
+    // Collection: admins (Server/Console-managed RBAC table)
+    // ---------------------------------------------------------
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && isOwner(adminId);
+      allow list, create, update, delete: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Collection: welcomeEmails (Server-only delivery log)
+    // ---------------------------------------------------------
+    match /welcomeEmails/{recordId} {
+      allow get: if isAdmin() && isValidId(recordId);
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Collection: states (Public read if active, Admin full CRUD)
+    // ---------------------------------------------------------
+    match /states/{stateId} {
+      allow get: if isValidId(stateId) && (existing().isActive == true || isAdmin());
+      allow list: if existing().isActive == true || isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(stateId) &&
+        isValidState(incoming()) &&
+        incoming().stateId == stateId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(stateId) &&
+        isValidState(incoming()) &&
+        incoming().stateId == existing().stateId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(stateId);
+    }
+
+    // ---------------------------------------------------------
+    // Collection: cities (Public read if active, Admin full CRUD)
+    // ---------------------------------------------------------
+    match /cities/{cityId} {
+      allow get: if isValidId(cityId) && (existing().isActive == true || isAdmin());
+      allow list: if existing().isActive == true || isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(cityId) &&
+        isValidCity(incoming()) &&
+        incoming().cityId == cityId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(cityId) &&
+        isValidCity(incoming()) &&
+        incoming().cityId == existing().cityId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(cityId);
+    }
+
+    // ---------------------------------------------------------
+    // Collection: destinations (Public read if published, Admin full CRUD)
+    // ---------------------------------------------------------
+    match /destinations/{destinationId} {
+      allow get: if isValidId(destinationId) && (existing().isPublished == true || isAdmin());
+      allow list: if existing().isPublished == true || isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(destinationId) &&
+        isValidDestination(incoming()) &&
+        incoming().destinationId == destinationId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(destinationId) &&
+        isValidDestination(incoming()) &&
+        incoming().destinationId == existing().destinationId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(destinationId);
+    }
+
+    // ---------------------------------------------------------
+    // Collection: packages (Public read if published, Admin full CRUD)
+    // ---------------------------------------------------------
+    match /packages/{packageId} {
+      allow get: if isValidId(packageId) && (existing().isPublished == true || isAdmin());
+      allow list: if existing().isPublished == true || isAdmin();
+      allow create: if isValidId(packageId) &&
+        isValidPackage(incoming()) &&
+        incoming().packageId == packageId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        exists(/databases/$(database)/documents/destinations/$(incoming().destinationId));
+      allow update: if isValidId(packageId) &&
+        isValidPackage(incoming()) &&
+        incoming().packageId == existing().packageId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        exists(/databases/$(database)/documents/destinations/$(incoming().destinationId));
+      allow delete: if isValidId(packageId) && isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // Collection: packageEnquiries (Verified customer create/own-read, Admin manage)
+    // ---------------------------------------------------------
+    match /packageEnquiries/{enquiryId} {
+      allow get: if isSignedIn() && isValidId(enquiryId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isEmailVerified() &&
+        isValidId(enquiryId) &&
+        isValidPackageEnquiry(incoming()) &&
+        incoming().enquiryId == enquiryId &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().adminNotes == '' &&
+        incoming().adminResponse == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/packages/$(incoming().packageId)) &&
+        get(/databases/$(database)/documents/packages/$(incoming().packageId)).data.isPublished == true &&
+        get(/databases/$(database)/documents/packages/$(incoming().packageId)).data.availability.isAvailable == true &&
+        incoming().travellersCount <= get(/databases/$(database)/documents/packages/$(incoming().packageId)).data.availability.maxTravellers;
+      allow update: if isValidId(enquiryId) &&
+        isValidPackageEnquiry(incoming()) &&
+        incoming().enquiryId == existing().enquiryId &&
+        incoming().userId == existing().userId &&
+        incoming().packageId == existing().packageId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow delete: if isValidId(enquiryId) && isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // Collection: bookingCounters (Transaction-safe unique reference generator)
+    // ---------------------------------------------------------
+    match /bookingCounters/{counterId} {
+      allow get: if isEmailVerified() && isValidId(counterId);
+      allow list, delete: if false;
+      allow create: if isEmailVerified() &&
+        isValidId(counterId) &&
+        counterId == 'sequence' &&
+        incoming().keys().hasAll(['year', 'lastNumber', 'updatedAt']) &&
+        incoming().keys().hasOnly(['year', 'lastNumber', 'updatedAt']) &&
+        incoming().year is int &&
+        incoming().lastNumber == 1 &&
+        incoming().updatedAt == request.time;
+      allow update: if isEmailVerified() &&
+        isValidId(counterId) &&
+        counterId == 'sequence' &&
+        incoming().keys().hasAll(['year', 'lastNumber', 'updatedAt']) &&
+        incoming().keys().hasOnly(['year', 'lastNumber', 'updatedAt']) &&
+        incoming().year is int &&
+        incoming().lastNumber == existing().lastNumber + 1 &&
+        incoming().updatedAt == request.time;
+    }
+
+    // ---------------------------------------------------------
+    // Collection: bookings (Phase 5 Booking Lifecycle)
+    // ---------------------------------------------------------
+    match /bookings/{bookingId} {
+      allow get: if isSignedIn() && isValidId(bookingId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+
+      allow create: if isEmailVerified() &&
+        isValidId(bookingId) &&
+        isValidBooking(incoming()) &&
+        incoming().bookingId == bookingId &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().customerApprovalStatus == 'not_applicable' &&
+        incoming().customerChangeOrDeclineReason == '' &&
+        incoming().finalQuotedAmount == null &&
+        incoming().customerApprovedAmount == null &&
+        incoming().proposalVersion == 0 &&
+        incoming().activeProposal == null &&
+        incoming().proposalHistory.size() == 0 &&
+        incoming().cancellationRequest == null &&
+        incoming().rejectionReason == '' &&
+        incoming().itineraryId == null &&
+        incoming().confirmedAt == null &&
+        incoming().cancelledAt == null &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/packages/$(incoming().packageId)) &&
+        get(/databases/$(database)/documents/packages/$(incoming().packageId)).data.isPublished == true &&
+        get(/databases/$(database)/documents/packages/$(incoming().packageId)).data.availability.isAvailable == true &&
+        incoming().travellersCount <= get(/databases/$(database)/documents/packages/$(incoming().packageId)).data.availability.maxTravellers &&
+        (
+          incoming().enquiryId == null ||
+          (
+            exists(/databases/$(database)/documents/packageEnquiries/$(incoming().enquiryId)) &&
+            get(/databases/$(database)/documents/packageEnquiries/$(incoming().enquiryId)).data.userId == request.auth.uid
+          )
+        ) &&
+        getAfter(/databases/$(database)/documents/bookingCounters/sequence).data.lastNumber >= 1;
+
+      allow update: if isEmailVerified() &&
+        isValidId(bookingId) &&
+        isValidBooking(incoming()) &&
+        incoming().bookingId == existing().bookingId &&
+        incoming().bookingReference == existing().bookingReference &&
+        incoming().userId == existing().userId &&
+        incoming().packageId == existing().packageId &&
+        incoming().destinationId == existing().destinationId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(existing().userId) &&
+            !(existing().status in ['rejected', 'cancelled']) &&
+            (
+              // Action 1: Customer accepts active, non-expired proposal matching exact version
+              (
+                existing().status in ['proposal_sent', 'awaiting_customer_approval'] &&
+                existing().customerApprovalStatus == 'pending' &&
+                existing().activeProposal != null &&
+                existing().activeProposal.version == existing().proposalVersion &&
+                existing().activeProposal.expiresAtMs > request.time.toMillis() &&
+                incoming().status == existing().status &&
+                incoming().proposalVersion == existing().proposalVersion &&
+                incoming().finalQuotedAmount == existing().finalQuotedAmount &&
+                incoming().customerApprovalStatus == 'approved' &&
+                incoming().customerApprovedAmount == existing().activeProposal.totalAmount &&
+                incoming().activeProposal != null &&
+                incoming().activeProposal.version == existing().activeProposal.version &&
+                incoming().activeProposal.totalAmount == existing().activeProposal.totalAmount &&
+                incoming().activeProposal.customerDecision == 'approved' &&
+                incoming().activeProposal.decidedByUid == request.auth.uid &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'customerApprovalStatus',
+                  'customerApprovedAmount',
+                  'activeProposal',
+                  'proposalHistory',
+                  'timeline',
+                  'updatedAt'
+                ])
+              ) ||
+              // Action 2: Customer requests changes to active pending proposal
+              (
+                existing().status in ['proposal_sent', 'awaiting_customer_approval'] &&
+                existing().customerApprovalStatus == 'pending' &&
+                existing().activeProposal != null &&
+                existing().activeProposal.expiresAtMs > request.time.toMillis() &&
+                incoming().status == 'changes_requested' &&
+                incoming().customerApprovalStatus == 'changes_requested' &&
+                incoming().customerChangeOrDeclineReason.size() >= 3 &&
+                incoming().proposalVersion == existing().proposalVersion &&
+                incoming().finalQuotedAmount == existing().finalQuotedAmount &&
+                incoming().customerApprovedAmount == existing().customerApprovedAmount &&
+                incoming().activeProposal != null &&
+                incoming().activeProposal.customerDecision == 'changes_requested' &&
+                incoming().activeProposal.decidedByUid == request.auth.uid &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status',
+                  'customerApprovalStatus',
+                  'customerChangeOrDeclineReason',
+                  'activeProposal',
+                  'proposalHistory',
+                  'timeline',
+                  'updatedAt'
+                ])
+              ) ||
+              // Action 3: Customer declines active pending proposal (moves back under review without cancelling)
+              (
+                existing().status in ['proposal_sent', 'awaiting_customer_approval'] &&
+                existing().customerApprovalStatus == 'pending' &&
+                existing().activeProposal != null &&
+                incoming().status == 'under_review' &&
+                incoming().customerApprovalStatus == 'declined' &&
+                incoming().customerChangeOrDeclineReason.size() >= 3 &&
+                incoming().proposalVersion == existing().proposalVersion &&
+                incoming().finalQuotedAmount == existing().finalQuotedAmount &&
+                incoming().customerApprovedAmount == existing().customerApprovedAmount &&
+                incoming().activeProposal != null &&
+                incoming().activeProposal.customerDecision == 'declined' &&
+                incoming().activeProposal.decidedByUid == request.auth.uid &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status',
+                  'customerApprovalStatus',
+                  'customerChangeOrDeclineReason',
+                  'activeProposal',
+                  'proposalHistory',
+                  'timeline',
+                  'updatedAt'
+                ])
+              ) ||
+              // Action 4: Customer submits a cancellation request
+              (
+                existing().status in ['pending', 'under_review', 'proposal_sent', 'awaiting_customer_approval', 'changes_requested', 'confirmed'] &&
+                incoming().status == 'cancellation_requested' &&
+                incoming().cancellationRequest != null &&
+                incoming().cancellationRequest.requestedByUid == request.auth.uid &&
+                incoming().cancellationRequest.adminDecision == 'pending' &&
+                incoming().cancellationRequest.adminResponse == '' &&
+                incoming().cancellationRequest.cancellationFeeInr == null &&
+                incoming().cancellationRequest.processedAtIso == null &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status',
+                  'cancellationRequest',
+                  'timeline',
+                  'updatedAt'
+                ])
+              ) ||
+              // Action 5: Mark proposal expired once expiresAtMs has genuinely passed
+              (
+                existing().status in ['proposal_sent', 'awaiting_customer_approval'] &&
+                existing().activeProposal != null &&
+                existing().activeProposal.expiresAtMs <= request.time.toMillis() &&
+                incoming().status == 'expired' &&
+                incoming().customerApprovalStatus == 'expired' &&
+                incoming().activeProposal != null &&
+                incoming().activeProposal.customerDecision == 'expired' &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status',
+                  'customerApprovalStatus',
+                  'activeProposal',
+                  'proposalHistory',
+                  'timeline',
+                  'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(bookingId);
+    }
+
+    // ---------------------------------------------------------
+    // Collection: bookingAdminNotes (Strictly Admin-Only Private Notes)
+    // ---------------------------------------------------------
+    match /bookingAdminNotes/{bookingId} {
+      allow get: if isAdmin() && isValidId(bookingId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(bookingId) &&
+        isValidBookingAdminNotes(incoming()) &&
+        incoming().bookingId == bookingId &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/bookings/$(bookingId));
+      allow update: if isAdmin() &&
+        isValidId(bookingId) &&
+        isValidBookingAdminNotes(incoming()) &&
+        incoming().bookingId == existing().bookingId &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(bookingId);
+    }
+
+    // ---------------------------------------------------------
+    // Collection: itineraries (Admin CRUD, Booking Owner Read)
+    // ---------------------------------------------------------
+    match /itineraries/{itineraryId} {
+      allow get: if isSignedIn() && isValidId(itineraryId) && (
+        isAdmin() ||
+        (
+          exists(/databases/$(database)/documents/bookings/$(existing().bookingId)) &&
+          get(/databases/$(database)/documents/bookings/$(existing().bookingId)).data.userId == request.auth.uid
+        )
+      );
+      allow list: if isSignedIn() && (isAdmin() || existing().userId == request.auth.uid);
+      allow create: if isAdmin() &&
+        isValidId(itineraryId) &&
+        isValidItinerary(incoming()) &&
+        incoming().itineraryId == itineraryId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/bookings/$(incoming().bookingId));
+      allow update: if isAdmin() &&
+        isValidId(itineraryId) &&
+        isValidItinerary(incoming()) &&
+        incoming().itineraryId == existing().itineraryId &&
+        incoming().bookingId == existing().bookingId &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(itineraryId);
+    }
+
+    // ---------------------------------------------------------
+    // Collection: bookingEmailLogs (Tracked delivery log per booking)
+    // ---------------------------------------------------------
+    match /bookingEmailLogs/{logId} {
+      allow get: if isSignedIn() && isValidId(logId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isEmailVerified() &&
+        isValidId(logId) &&
+        isValidBookingEmailLog(incoming()) &&
+        incoming().logId == logId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/bookings/$(incoming().bookingId)) &&
+        (
+          isAdmin() ||
+          (
+            incoming().userId == request.auth.uid &&
+            get(/databases/$(database)/documents/bookings/$(incoming().bookingId)).data.userId == request.auth.uid
+          )
+        );
+      allow update: if isEmailVerified() &&
+        isValidId(logId) &&
+        isValidBookingEmailLog(incoming()) &&
+        incoming().logId == existing().logId &&
+        incoming().bookingId == existing().bookingId &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().userId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'attempts', 'messageId', 'errorMessage', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(logId);
+    }
+
+    // ---------------------------------------------------------
+    // Collection: payments (Verified Razorpay transactions & admin refunds)
+    // ---------------------------------------------------------
+    match /payments/{paymentId} {
+      allow get: if isSignedIn() && isValidId(paymentId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isEmailVerified() &&
+        isValidId(paymentId) &&
+        isValidPayment(incoming()) &&
+        incoming().paymentId == paymentId &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'paid' &&
+        incoming().refundId == '' &&
+        incoming().refundAmountInr == 0 &&
+        incoming().refundReason == '' &&
+        incoming().refundedAtIso == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/bookings/$(incoming().bookingId)) &&
+        get(/databases/$(database)/documents/bookings/$(incoming().bookingId)).data.userId == request.auth.uid;
+      allow update: if isAdmin() &&
+        isValidId(paymentId) &&
+        isValidPayment(incoming()) &&
+        incoming().paymentId == existing().paymentId &&
+        incoming().bookingId == existing().bookingId &&
+        incoming().userId == existing().userId &&
+        incoming().razorpayOrderId == existing().razorpayOrderId &&
+        incoming().razorpayPaymentId == existing().razorpayPaymentId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Collection: reviews (Booking-verified customer ratings + admin moderation)
+    // ---------------------------------------------------------
+    match /reviews/{reviewId} {
+      allow get: if isValidId(reviewId) && (
+        existing().status == 'approved' ||
+        (isSignedIn() && existing().userId == request.auth.uid) ||
+        isAdmin()
+      );
+      allow list: if existing().status == 'approved' ||
+        (isSignedIn() && existing().userId == request.auth.uid) ||
+        isAdmin();
+      allow create: if isEmailVerified() &&
+        isValidId(reviewId) &&
+        isValidReview(incoming()) &&
+        incoming().reviewId == reviewId &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().adminNote == '' &&
+        incoming().isVerifiedBooking == true &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/bookings/$(incoming().bookingId)) &&
+        get(/databases/$(database)/documents/bookings/$(incoming().bookingId)).data.userId == request.auth.uid &&
+        get(/databases/$(database)/documents/bookings/$(incoming().bookingId)).data.status == 'confirmed';
+      allow update: if isAdmin() &&
+        isValidId(reviewId) &&
+        isValidReview(incoming()) &&
+        incoming().reviewId == existing().reviewId &&
+        incoming().userId == existing().userId &&
+        incoming().bookingId == existing().bookingId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(reviewId) && (
+        isAdmin() ||
+        (isOwner(existing().userId) && existing().status == 'pending')
+      );
+    }
+
+    // ---------------------------------------------------------
+    // Collection: offers (Active coupon codes public read, Admin CRUD)
+    // ---------------------------------------------------------
+    match /offers/{offerId} {
+      allow get: if isValidId(offerId) && (existing().isActive == true || isAdmin());
+      allow list: if existing().isActive == true || isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(offerId) &&
+        isValidOffer(incoming()) &&
+        incoming().offerId == offerId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(offerId) &&
+        isValidOffer(incoming()) &&
+        incoming().offerId == existing().offerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(offerId);
+    }
+
+    // ---------------------------------------------------------
+    // Collection: notifications (Per-user in-app notifications)
+    // ---------------------------------------------------------
+    match /notifications/{notificationId} {
+      allow get: if isSignedIn() && isValidId(notificationId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isEmailVerified() &&
+        isValidId(notificationId) &&
+        isValidNotification(incoming()) &&
+        incoming().notificationId == notificationId &&
+        incoming().isRead == false &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (isAdmin() || incoming().userId == request.auth.uid);
+      allow update: if isSignedIn() &&
+        isValidId(notificationId) &&
+        isValidNotification(incoming()) &&
+        incoming().notificationId == existing().notificationId &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(existing().userId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt'])
+          )
+        );
+      allow delete: if isSignedIn() && isValidId(notificationId) && (existing().userId == request.auth.uid || isAdmin());
+    }
+
+    // ---------------------------------------------------------
+    // Collection: notificationPreferences (Per-user communication & language settings)
+    // ---------------------------------------------------------
+    match /notificationPreferences/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        (isOwner(userId) || isAdmin()) &&
+        isValidNotificationPreferences(incoming()) &&
+        incoming().userId == userId &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        (isOwner(userId) || isAdmin()) &&
+        isValidNotificationPreferences(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // ---------------------------------------------------------
+    // Collection: supportTickets (Verified customer support tickets + admin responses)
+    // ---------------------------------------------------------
+    match /supportTickets/{ticketId} {
+      allow get: if isSignedIn() && isValidId(ticketId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isEmailVerified() &&
+        isValidId(ticketId) &&
+        isValidSupportTicket(incoming()) &&
+        incoming().ticketId == ticketId &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'open' &&
+        incoming().adminResponse == '' &&
+        incoming().respondedByUid == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isEmailVerified() &&
+        isValidId(ticketId) &&
+        isValidSupportTicket(incoming()) &&
+        incoming().ticketId == existing().ticketId &&
+        incoming().userId == existing().userId &&
+        incoming().ticketNumber == existing().ticketNumber &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(existing().userId) &&
+            incoming().status == 'closed' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(ticketId);
+    }
+
+    // ---------------------------------------------------------
+    // Collection: wishlists (Customer saved destinations & packages)
+    // ---------------------------------------------------------
+    match /wishlists/{wishlistId} {
+      allow get: if isSignedIn() && isValidId(wishlistId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isEmailVerified() &&
+        isValidId(wishlistId) &&
+        isValidWishlistItem(incoming()) &&
+        incoming().wishlistId == wishlistId &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(wishlistId) && (existing().userId == request.auth.uid || isAdmin());
+    }
+  }
+}

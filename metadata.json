@@ -1,0 +1,6 @@
+{
+  "name": "YatraNest",
+  "description": "Every Journey Finds Its Way. Discover destinations across India, customise travel packages, and submit booking requests with YatraNest.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
