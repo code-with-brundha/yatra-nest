@@ -16,7 +16,9 @@ import {
   db,
   FIRESTORE_COLLECTIONS,
   handleFirestoreError,
+  isOfflineFirestoreError,
   OperationType,
+  recoverFirestoreNetwork,
 } from './firebase';
 
 export type UserRole = 'customer' | 'admin';
@@ -43,6 +45,17 @@ export async function getUserProfile(uid: string): Promise<UserProfile | null> {
     if (!snap.exists()) return null;
     return snap.data() as UserProfile;
   } catch (error) {
+    if (isOfflineFirestoreError(error)) {
+      await recoverFirestoreNetwork();
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      try {
+        const retrySnap = await getDoc(doc(db, FIRESTORE_COLLECTIONS.USERS, uid));
+        if (!retrySnap.exists()) return null;
+        return retrySnap.data() as UserProfile;
+      } catch (retryError) {
+        handleFirestoreError(retryError, OperationType.GET, path);
+      }
+    }
     handleFirestoreError(error, OperationType.GET, path);
   }
 }
