@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import nodemailer from 'nodemailer';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
@@ -278,13 +279,28 @@ function escapeHtml(value: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
-function getSmtpConfig() {
-  const host = (process.env.EMAIL_HOST || process.env.email_host || '').trim();
-  const user = (process.env.EMAIL_USER || process.env.email_user || '').trim();
-  const rawPass = (process.env.EMAIL_PASS || process.env.email_pass || '').trim();
-  const port = Number(process.env.EMAIL_PORT || process.env.email_port || 465);
+function stripEnvQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
 
-  const pass = host.includes('gmail.com') ? rawPass.replace(/\s+/g, '') : rawPass;
+function getSmtpConfig() {
+  const user = stripEnvQuotes(process.env.EMAIL_USER || process.env.email_user || '');
+  const rawPass = stripEnvQuotes(process.env.EMAIL_PASS || process.env.email_pass || '');
+  let host = stripEnvQuotes(process.env.EMAIL_HOST || process.env.email_host || '');
+  if (!host && user.toLowerCase().endsWith('@gmail.com')) {
+    host = 'smtp.gmail.com';
+  }
+  const rawPort = stripEnvQuotes(process.env.EMAIL_PORT || process.env.email_port || '465');
+  const port = Number(rawPort || 465);
+
+  const pass = host.toLowerCase().includes('gmail') ? rawPass.replace(/\s+/g, '') : rawPass;
 
   if (!host || !user || !pass) {
     return null;
@@ -298,16 +314,235 @@ function getSmtpConfig() {
   };
 }
 
-function createTransporter(smtp: NonNullable<ReturnType<typeof getSmtpConfig>>) {
+function getHttpsEmailFallbackConfig() {
+  const resendApiKey = stripEnvQuotes(process.env.RESEND_API_KEY || '');
+  const brevoApiKey = stripEnvQuotes(process.env.BREVO_API_KEY || '');
+  const smtpUser = stripEnvQuotes(process.env.EMAIL_USER || process.env.email_user || '');
+  const emailFrom = stripEnvQuotes(process.env.EMAIL_FROM || '');
+  return {
+    resendApiKey,
+    brevoApiKey,
+    fromAddress: emailFrom || smtpUser || 'onboarding@resend.dev',
+  };
+}
+
+async function resolveIpv4Host(hostname: string): Promise<string> {
+  try {
+    const result = await dns.promises.lookup(hostname, { family: 4 });
+    return result.address || hostname;
+  } catch {
+    return hostname;
+  }
+}
+
+async function createTransporterForPort(
+  smtp: NonNullable<ReturnType<typeof getSmtpConfig>>,
+  port: number
+) {
+  const targetHost = await resolveIpv4Host(smtp.host);
+  const secure = port === 465;
   return nodemailer.createTransport({
-    host: smtp.host,
-    port: smtp.port,
-    secure: smtp.port === 465,
+    host: targetHost,
+    port,
+    secure,
+    requireTLS: !secure && (port === 587 || smtp.host.toLowerCase().includes('gmail')),
     auth: {
       user: smtp.user,
       pass: smtp.pass,
     },
+    tls: {
+      servername: smtp.host,
+    },
+    connectionTimeout: 8000,
+    greetingTimeout: 8000,
+    socketTimeout: 12000,
+    dnsTimeout: 5000,
   });
+}
+
+function isSmtpConnectionError(err: unknown): boolean {
+  const e = err as { code?: string; message?: string };
+  const code = String(e?.code || '').toUpperCase();
+  const msg = String(e?.message || '').toLowerCase();
+  return (
+    ['ETIMEDOUT', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'ESOCKET', 'ECONNRESET'].includes(
+      code
+    ) ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('econnrefused') ||
+    msg.includes('greeting never received') ||
+    msg.includes('socket close')
+  );
+}
+
+function formatEmailDeliveryError(err: unknown): string {
+  const e = err as { code?: string; responseCode?: number; message?: string };
+  const code = String(e?.code || '').toUpperCase();
+  const responseCode = e?.responseCode;
+  const raw = e instanceof Error ? e.message : String(err || 'SMTP delivery failed.');
+
+  if (code === 'EAUTH' || responseCode === 535 || raw.toLowerCase().includes('535-5.7.8')) {
+    return 'Gmail SMTP authentication failed (EAUTH). Verify EMAIL_USER is your full Gmail address, 2-Step Verification is enabled, and EMAIL_PASS is a valid 16-character Gmail App Password.';
+  }
+
+  if (isSmtpConnectionError(err)) {
+    return `Could not reach SMTP server (${code || 'TIMEOUT'}). If hosted on Render Free Tier, note that Render blocks outbound SMTP ports (25/465/587); upgrade to a paid instance or set RESEND_API_KEY / BREVO_API_KEY for HTTPS delivery.`;
+  }
+
+  return raw.slice(0, 300);
+}
+
+interface TransactionalMailPayload {
+  from?: string;
+  to: string;
+  replyTo?: string;
+  subject: string;
+  html?: string;
+  text: string;
+}
+
+async function sendViaResend(
+  apiKey: string,
+  from: string,
+  payload: TransactionalMailPayload
+): Promise<{ messageId: string }> {
+  const res = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      from,
+      to: [payload.to],
+      reply_to: payload.replyTo || undefined,
+      subject: payload.subject,
+      html: payload.html || undefined,
+      text: payload.text,
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as { id?: string; message?: string };
+  if (!res.ok || !data.id) {
+    throw new Error(data.message || `Resend API error (${res.status})`);
+  }
+  return { messageId: data.id };
+}
+
+async function sendViaBrevo(
+  apiKey: string,
+  senderEmail: string,
+  payload: TransactionalMailPayload
+): Promise<{ messageId: string }> {
+  const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: {
+      'api-key': apiKey,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      sender: { name: 'YatraNest', email: senderEmail },
+      to: [{ email: payload.to }],
+      replyTo: payload.replyTo ? { email: payload.replyTo } : undefined,
+      subject: payload.subject,
+      htmlContent: payload.html || undefined,
+      textContent: payload.text,
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as { messageId?: string; message?: string };
+  if (!res.ok) {
+    throw new Error(data.message || `Brevo API error (${res.status})`);
+  }
+  return { messageId: data.messageId || 'brevo-delivered' };
+}
+
+function sanitizeHeaderValue(raw: string): string {
+  return raw.replace(/[\r\n]+/g, ' ').trim();
+}
+
+async function sendTransactionalEmail(payload: TransactionalMailPayload): Promise<{
+  messageId: string;
+  transport: string;
+}> {
+  const safePayload: TransactionalMailPayload = {
+    ...payload,
+    from: payload.from ? sanitizeHeaderValue(payload.from) : undefined,
+    to: sanitizeHeaderValue(payload.to),
+    replyTo: payload.replyTo ? sanitizeHeaderValue(payload.replyTo) : undefined,
+    subject: sanitizeHeaderValue(payload.subject),
+  };
+  const smtp = getSmtpConfig();
+  const httpsFallback = getHttpsEmailFallbackConfig();
+
+  if (!smtp) {
+    if (httpsFallback.resendApiKey) {
+      const info = await sendViaResend(
+        httpsFallback.resendApiKey,
+        safePayload.from || `YatraNest <${httpsFallback.fromAddress}>`,
+        safePayload
+      );
+      return { messageId: info.messageId, transport: 'resend-https' };
+    }
+    if (httpsFallback.brevoApiKey && httpsFallback.fromAddress.includes('@')) {
+      const info = await sendViaBrevo(
+        httpsFallback.brevoApiKey,
+        httpsFallback.fromAddress,
+        safePayload
+      );
+      return { messageId: info.messageId, transport: 'brevo-https' };
+    }
+    throw new Error(
+      'Email credentials (EMAIL_HOST, EMAIL_USER, EMAIL_PASS) are not configured on the server.'
+    );
+  }
+
+  const fromHeader = safePayload.from || `YatraNest <${smtp.user}>`;
+  const portsToTry = smtp.port === 465 ? [465, 587] : smtp.port === 587 ? [587, 465] : [smtp.port];
+
+  let lastError: unknown = null;
+  for (let i = 0; i < portsToTry.length; i += 1) {
+    const port = portsToTry[i];
+    try {
+      const transporter = await createTransporterForPort(smtp, port);
+      const info = await transporter.sendMail({
+        from: fromHeader,
+        to: safePayload.to,
+        replyTo: safePayload.replyTo,
+        subject: safePayload.subject,
+        html: safePayload.html,
+        text: safePayload.text,
+      });
+      return { messageId: info.messageId || 'smtp-delivered', transport: `smtp-${port}` };
+    } catch (err) {
+      lastError = err;
+      const errInfo = err as { code?: string; responseCode?: number; message?: string };
+      console.warn(
+        `SMTP attempt failed on ${smtp.host}:${port} (${errInfo?.code || 'ERR'}):`,
+        errInfo?.message || err
+      );
+      if (!isSmtpConnectionError(err)) {
+        break;
+      }
+    }
+  }
+
+  // Optional HTTPS (port 443) fallback for hosts like Render Free Tier that block outbound SMTP
+  if (isSmtpConnectionError(lastError)) {
+    if (httpsFallback.resendApiKey) {
+      const info = await sendViaResend(
+        httpsFallback.resendApiKey,
+        `YatraNest <${httpsFallback.fromAddress}>`,
+        safePayload
+      );
+      return { messageId: info.messageId, transport: 'resend-https' };
+    }
+    if (httpsFallback.brevoApiKey && smtp.user) {
+      const info = await sendViaBrevo(httpsFallback.brevoApiKey, smtp.user, safePayload);
+      return { messageId: info.messageId, transport: 'brevo-https' };
+    }
+  }
+
+  throw lastError;
 }
 
 function resolvePublicAppUrl(req: Request): string {
@@ -463,7 +698,19 @@ async function verifyBearerUser(req: Request) {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '64kb' }));
+
+  app.get('/api/email/status', (_req: Request, res: Response) => {
+    const smtp = getSmtpConfig();
+    const httpsFallback = getHttpsEmailFallbackConfig();
+    res.json({
+      configured: Boolean(smtp || httpsFallback.resendApiKey || httpsFallback.brevoApiKey),
+      smtpConfigured: Boolean(smtp),
+      resendConfigured: Boolean(httpsFallback.resendApiKey),
+      brevoConfigured: Boolean(httpsFallback.brevoApiKey),
+    });
+  });
 
   app.post('/api/email/welcome', async (req: Request, res: Response) => {
     let authCtx;
@@ -489,7 +736,7 @@ async function startServer() {
       return;
     }
 
-    const { decoded } = authCtx;
+    const { decoded, idToken } = authCtx;
 
     if (decoded.email_verified !== true || !decoded.email) {
       res.status(412).json({
@@ -512,14 +759,34 @@ async function startServer() {
       return;
     }
 
+    if (!forceRetry) {
+      const existingUserDoc = await fetchFirestoreDocAsUser('users', decoded.uid, idToken).catch(
+        () => ({ exists: false, fields: undefined })
+      );
+      if (
+        existingUserDoc.exists &&
+        readFirestoreStringField(existingUserDoc.fields, 'welcomeEmailStatus') === 'sent'
+      ) {
+        sentWelcomeUids.add(decoded.uid);
+        res.json({
+          delivered: false,
+          alreadySent: true,
+          status: 'already_sent',
+          message: 'Welcome email was already delivered to your verified email address.',
+        });
+        return;
+      }
+    }
+
     const smtp = getSmtpConfig();
-    if (!smtp) {
+    const httpsFallback = getHttpsEmailFallbackConfig();
+    if (!smtp && !httpsFallback.resendApiKey && !httpsFallback.brevoApiKey) {
       res.status(503).json({
         delivered: false,
         alreadySent: false,
         status: 'unconfigured',
         message:
-          'SMTP email credentials (EMAIL_HOST, EMAIL_USER, EMAIL_PASS) are not configured on the server.',
+          'Email credentials (EMAIL_HOST, EMAIL_USER, EMAIL_PASS) are not configured on the server.',
       });
       return;
     }
@@ -535,9 +802,7 @@ async function startServer() {
     const appUrl = resolvePublicAppUrl(req);
 
     try {
-      const transporter = createTransporter(smtp);
-      const info = await transporter.sendMail({
-        from: `YatraNest <${smtp.user}>`,
+      const info = await sendTransactionalEmail({
         to: decoded.email,
         subject: WELCOME_SUBJECT,
         html: buildWelcomeHtml(fullName, appUrl),
@@ -554,8 +819,8 @@ async function startServer() {
         messageId: info.messageId,
       });
     } catch (error) {
-      const msg = error instanceof Error ? error.message.slice(0, 300) : 'SMTP delivery failed.';
-      console.error('Welcome email SMTP error:', msg);
+      const msg = formatEmailDeliveryError(error);
+      console.error('Welcome email delivery error:', msg);
       res.status(500).json({
         delivered: false,
         alreadySent: false,
@@ -584,7 +849,8 @@ async function startServer() {
     }
 
     const smtp = getSmtpConfig();
-    if (!smtp) {
+    const httpsFallback = getHttpsEmailFallbackConfig();
+    if (!smtp && !httpsFallback.resendApiKey && !httpsFallback.brevoApiKey) {
       res.status(503).json({
         delivered: false,
         message: 'SMTP email is not configured on the server.',
@@ -671,33 +937,28 @@ Track updates in your dashboard: ${dashboardUrl}
 Team YatraNest`;
 
     try {
-      const transporter = createTransporter(smtp);
-      const info = await transporter.sendMail({
-        from: `YatraNest <${smtp.user}>`,
+      const info = await sendTransactionalEmail({
         to: decoded.email,
         subject: `YatraNest Enquiry Received (${referenceCode}) – ${packageName}`,
         html,
         text,
       });
 
-      if (decoded.email.toLowerCase() !== smtp.user.toLowerCase()) {
-        await transporter
-          .sendMail({
-            from: `YatraNest <${smtp.user}>`,
-            to: smtp.user,
-            replyTo: decoded.email,
-            subject: `[New Enquiry] ${referenceCode} – ${packageName}`,
-            text: `New customer enquiry from ${customerName} (${decoded.email}).\n\n${text}`,
-          })
-          .catch((adminNotifyErr) => {
-            console.warn('Admin enquiry copy failed:', adminNotifyErr);
-          });
+      if (smtp && decoded.email.toLowerCase() !== smtp.user.toLowerCase()) {
+        await sendTransactionalEmail({
+          to: smtp.user,
+          replyTo: decoded.email,
+          subject: `[New Enquiry] ${referenceCode} – ${packageName}`,
+          text: `New customer enquiry from ${customerName} (${decoded.email}).\n\n${text}`,
+        }).catch((adminNotifyErr) => {
+          console.warn('Admin enquiry copy failed:', adminNotifyErr);
+        });
       }
 
       res.json({ delivered: true, messageId: info.messageId });
     } catch (error) {
-      const msg = error instanceof Error ? error.message.slice(0, 300) : 'SMTP delivery failed.';
-      console.error('Enquiry confirmation SMTP error:', msg);
+      const msg = formatEmailDeliveryError(error);
+      console.error('Enquiry confirmation email error:', msg);
       res.status(500).json({ delivered: false, message: msg });
     }
   });
@@ -851,7 +1112,8 @@ Team YatraNest`;
     }
 
     const smtp = getSmtpConfig();
-    if (!smtp) {
+    const httpsFallback = getHttpsEmailFallbackConfig();
+    if (!smtp && !httpsFallback.resendApiKey && !httpsFallback.brevoApiKey) {
       res.status(503).json({
         delivered: false,
         alreadySent: false,
@@ -863,8 +1125,9 @@ Team YatraNest`;
     }
 
     const isToAdmin = ADMIN_RECIPIENT_BOOKING_EVENTS.has(eventType);
-    const recipientEmail = isToAdmin ? smtp.user : bookingCustomerEmail || decoded.email || '';
-    if (!recipientEmail) {
+    const adminInbox = smtp?.user || httpsFallback.fromAddress;
+    const recipientEmail = isToAdmin ? adminInbox : bookingCustomerEmail || decoded.email || '';
+    if (!recipientEmail || !recipientEmail.includes('@')) {
       res.status(400).json({
         delivered: false,
         alreadySent: false,
@@ -896,9 +1159,7 @@ Team YatraNest`;
     const attempts = (cached?.attempts || 0) + 1;
 
     try {
-      const transporter = createTransporter(smtp);
-      const info = await transporter.sendMail({
-        from: `YatraNest <${smtp.user}>`,
+      const info = await sendTransactionalEmail({
         to: recipientEmail,
         replyTo: isToAdmin && bookingCustomerEmail ? bookingCustomerEmail : undefined,
         subject: content.subject,
@@ -925,9 +1186,8 @@ Team YatraNest`;
         errorMessage: '',
       });
     } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message.slice(0, 300) : 'SMTP delivery failed.';
-      console.error(`Booking email SMTP error (${eventType}):`, errorMessage);
+      const errorMessage = formatEmailDeliveryError(error);
+      console.error(`Booking email delivery error (${eventType}):`, errorMessage);
 
       bookingEmailDeliveryMap.set(idempotencyKey, {
         status: 'failed',
@@ -1235,13 +1495,10 @@ Team YatraNest`;
       const paidAtIso = new Date().toISOString();
 
       let emailDelivered = false;
-      const smtp = getSmtpConfig();
-      if (smtp && customerEmail) {
+      if (customerEmail) {
         const appUrl = resolvePublicAppUrl(req);
         try {
-          const transporter = createTransporter(smtp);
-          await transporter.sendMail({
-            from: `YatraNest <${smtp.user}>`,
+          await sendTransactionalEmail({
             to: customerEmail,
             subject: `Payment Receipt ${receiptNumber} – ${bookingReference}`,
             text: `Hello ${customerName},\n\nThank you! Your Razorpay payment of INR ${amountInr.toLocaleString('en-IN')} for ${packageName} (${bookingReference}) has been verified.\n\nReceipt Number: ${receiptNumber}\nRazorpay Payment ID: ${razorpayPaymentId}\nRazorpay Order ID: ${razorpayOrderId}\n\nView trip & download receipt: ${appUrl}/my-trips/${bookingId}\n\nTeam YatraNest`,
@@ -1372,17 +1629,12 @@ Team YatraNest`;
       }
 
       const refundedAtIso = new Date().toISOString();
-      const smtp = getSmtpConfig();
-      if (smtp && customerEmail) {
-        const transporter = createTransporter(smtp);
-        await transporter
-          .sendMail({
-            from: `YatraNest <${smtp.user}>`,
-            to: customerEmail,
-            subject: `Refund Processed (${bookingReference}) – INR ${refundAmountInr.toLocaleString('en-IN')}`,
-            text: `Hello ${customerName},\n\nA refund of INR ${refundAmountInr.toLocaleString('en-IN')} has been initiated via Razorpay for booking ${bookingReference}.\nRefund ID: ${refundPayload.id}\nReason: ${reason}\n\nFunds typically reflect within 5-7 business days.\n\nTeam YatraNest`,
-          })
-          .catch((mailErr) => console.warn('Refund notification email failed:', mailErr));
+      if (customerEmail) {
+        await sendTransactionalEmail({
+          to: customerEmail,
+          subject: `Refund Processed (${bookingReference}) – INR ${refundAmountInr.toLocaleString('en-IN')}`,
+          text: `Hello ${customerName},\n\nA refund of INR ${refundAmountInr.toLocaleString('en-IN')} has been initiated via Razorpay for booking ${bookingReference}.\nRefund ID: ${refundPayload.id}\nReason: ${reason}\n\nFunds typically reflect within 5-7 business days.\n\nTeam YatraNest`,
+        }).catch((mailErr) => console.warn('Refund notification email failed:', mailErr));
       }
 
       res.json({
@@ -1505,19 +1757,22 @@ Team YatraNest`;
     }
 
     const body = (req.body || {}) as Record<string, unknown>;
-    const name = String(body.name || '').trim().slice(0, 120);
-    const email = String(body.email || '').trim().slice(0, 254);
-    const subject = String(body.subject || 'YatraNest Travel Enquiry').trim().slice(0, 160);
+    const name = sanitizeHeaderValue(String(body.name || '').slice(0, 120));
+    const email = sanitizeHeaderValue(String(body.email || '').slice(0, 254));
+    const subject = sanitizeHeaderValue(
+      String(body.subject || 'YatraNest Travel Enquiry').slice(0, 160)
+    );
     const message = String(body.message || '').trim().slice(0, 3000);
-    const phone = String(body.phone || '').trim().slice(0, 30);
+    const phone = sanitizeHeaderValue(String(body.phone || '').slice(0, 30));
 
-    if (!name || !email || !email.includes('@') || message.length < 5) {
+    if (!name || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || message.length < 5) {
       res.status(400).json({ delivered: false, message: 'Please provide a valid name, email, and message.' });
       return;
     }
 
     const smtp = getSmtpConfig();
-    if (!smtp) {
+    const httpsFallback = getHttpsEmailFallbackConfig();
+    if (!smtp && !httpsFallback.resendApiKey && !httpsFallback.brevoApiKey) {
       res.status(503).json({
         delivered: false,
         message: 'Email dispatch service is not configured on the server.',
@@ -1525,24 +1780,23 @@ Team YatraNest`;
       return;
     }
 
+    const adminInbox = smtp?.user || httpsFallback.fromAddress;
+
     try {
-      const transporter = createTransporter(smtp);
-      await transporter.sendMail({
-        from: `YatraNest Contact <${smtp.user}>`,
-        to: smtp.user,
+      await sendTransactionalEmail({
+        from: smtp ? `YatraNest Contact <${smtp.user}>` : undefined,
+        to: adminInbox,
         replyTo: email,
         subject: `[Contact Form] ${subject} – ${name}`,
         text: `Name: ${name}\nEmail: ${email}\nPhone: ${phone || 'Not provided'}\nSubject: ${subject}\n\nMessage:\n${message}`,
       });
 
-      await transporter
-        .sendMail({
-          from: `YatraNest Support <${smtp.user}>`,
-          to: email,
-          subject: `We received your message – ${subject}`,
-          text: `Hello ${name},\n\nThank you for reaching out to YatraNest. Our travel coordinator team has received your message and will reply shortly.\n\nSummary:\n${message}\n\nTeam YatraNest`,
-        })
-        .catch(() => undefined);
+      await sendTransactionalEmail({
+        from: smtp ? `YatraNest Support <${smtp.user}>` : undefined,
+        to: email,
+        subject: `We received your message – ${subject}`,
+        text: `Hello ${name},\n\nThank you for reaching out to YatraNest. Our travel coordinator team has received your message and will reply shortly.\n\nSummary:\n${message}\n\nTeam YatraNest`,
+      }).catch(() => undefined);
 
       res.json({
         delivered: true,
@@ -1551,7 +1805,7 @@ Team YatraNest`;
     } catch (err) {
       res.status(500).json({
         delivered: false,
-        message: err instanceof Error ? err.message : 'Failed to send contact message.',
+        message: formatEmailDeliveryError(err),
       });
     }
   });
@@ -1571,7 +1825,8 @@ Team YatraNest`;
     }
 
     const smtp = getSmtpConfig();
-    if (!smtp) {
+    const httpsFallback = getHttpsEmailFallbackConfig();
+    if (!smtp && !httpsFallback.resendApiKey && !httpsFallback.brevoApiKey) {
       res.status(503).json({ delivered: false, message: 'SMTP email is not configured.' });
       return;
     }
@@ -1612,20 +1867,20 @@ Team YatraNest`;
     const adminResponse = readFirestoreStringField(ticketDoc.fields, 'adminResponse');
     const status = readFirestoreStringField(ticketDoc.fields, 'status');
     const appUrl = resolvePublicAppUrl(req);
+    const adminInbox = smtp?.user || httpsFallback.fromAddress;
 
     try {
-      const transporter = createTransporter(smtp);
       if (eventType === 'admin_reply' && isAdmin && customerEmail) {
-        await transporter.sendMail({
-          from: `YatraNest Support <${smtp.user}>`,
+        await sendTransactionalEmail({
+          from: smtp ? `YatraNest Support <${smtp.user}>` : undefined,
           to: customerEmail,
           subject: `Support Ticket Update (${ticketNumber}) – ${subject}`,
           text: `Hello ${customerName},\n\nYour support ticket ${ticketNumber} (${subject}) has been updated to "${status}".\n\nCoordinator Reply:\n${adminResponse}\n\nView ticket: ${appUrl}/support\n\nTeam YatraNest`,
         });
       } else {
-        await transporter.sendMail({
-          from: `YatraNest Support <${smtp.user}>`,
-          to: smtp.user,
+        await sendTransactionalEmail({
+          from: smtp ? `YatraNest Support <${smtp.user}>` : undefined,
+          to: adminInbox,
           replyTo: customerEmail || undefined,
           subject: `[New Support Ticket] ${ticketNumber} – ${subject}`,
           text: `Customer: ${customerName} (${customerEmail})\nTicket: ${ticketNumber}\nStatus: ${status}\n\nView in Admin Console: ${appUrl}/admin/support`,
@@ -1635,7 +1890,7 @@ Team YatraNest`;
     } catch (err) {
       res.status(500).json({
         delivered: false,
-        message: err instanceof Error ? err.message : 'Email notification failed.',
+        message: formatEmailDeliveryError(err),
       });
     }
   });

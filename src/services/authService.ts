@@ -79,8 +79,33 @@ export function mapFirebaseAuthError(error: unknown): string {
       return 'This link is invalid or has already been used.';
     case 'auth/requires-recent-login':
       return 'For security, please sign in again to complete this action.';
+    case 'auth/unauthorized-domain':
+      return 'This domain is not authorized in Firebase Authentication yet. Add this site domain under Firebase Console -> Authentication -> Settings -> Authorized domains.';
+    case 'auth/unauthorized-continue-uri':
+    case 'auth/invalid-continue-uri':
+      return 'This site URL is not yet added to Firebase Authorized domains for email redirects.';
     default:
       return err?.message || 'Authentication failed. Please try again.';
+  }
+}
+
+async function sendVerificationEmailSafely(user: User): Promise<void> {
+  try {
+    await sendEmailVerification(user, getVerificationActionSettings());
+  } catch (error) {
+    const code = (error as { code?: string })?.code || '';
+    if (
+      code === 'auth/unauthorized-continue-uri' ||
+      code === 'auth/invalid-continue-uri' ||
+      code === 'auth/missing-continue-uri'
+    ) {
+      console.warn(
+        'Custom verification continue URI is not authorized in Firebase Console yet; falling back to default Firebase verification link.'
+      );
+      await sendEmailVerification(user);
+      return;
+    }
+    throw error;
   }
 }
 
@@ -107,7 +132,7 @@ export async function registerWithEmail(input: {
     emailVerified: false,
   });
 
-  await sendEmailVerification(user, getVerificationActionSettings());
+  await sendVerificationEmailSafely(user);
 
   return { user, profile };
 }
@@ -195,7 +220,7 @@ export async function resendVerification(): Promise<void> {
   if (!auth.currentUser) {
     throw new Error('No active session found. Please log in again.');
   }
-  await sendEmailVerification(auth.currentUser, getVerificationActionSettings());
+  await sendVerificationEmailSafely(auth.currentUser);
 }
 
 export async function checkEmailVerificationStatus(): Promise<{

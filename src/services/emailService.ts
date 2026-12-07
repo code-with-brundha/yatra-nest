@@ -46,6 +46,8 @@ export function markLocalWelcomeEmailSent(uid: string): void {
   }
 }
 
+const inFlightWelcomeRequests = new Map<string, Promise<WelcomeEmailResponse>>();
+
 export async function triggerWelcomeEmail(options?: {
   forceRetry?: boolean;
 }): Promise<WelcomeEmailResponse> {
@@ -59,84 +61,98 @@ export async function triggerWelcomeEmail(options?: {
     };
   }
 
-  let serverFallbackReason: string | null = null;
-
-  try {
-    const idToken = await user.getIdToken();
-    const res = await fetch('/api/email/welcome', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: JSON.stringify({
-        fullName: user.displayName || '',
-        forceRetry: Boolean(options?.forceRetry),
-      }),
-    });
-
-    const contentType = res.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) {
-      const data = (await res.json()) as WelcomeEmailResponse;
-      if (res.ok && (data.delivered || data.alreadySent)) {
-        markLocalWelcomeEmailSent(user.uid);
-        return data;
-      }
-      if (res.status !== 503 && res.status !== 404) {
-        return data;
-      }
-      serverFallbackReason = data.message || null;
-    }
-  } catch {
-    // Express API unreachable (e.g. static hosting); fall back to Cloud Functions below
+  const existingPromise = inFlightWelcomeRequests.get(user.uid);
+  if (existingPromise) {
+    return existingPromise;
   }
 
-  try {
-    const callable = httpsCallable<Record<string, never>, WelcomeEmailResponse>(
-      functions,
-      CLOUD_FUNCTIONS.SEND_WELCOME_EMAIL
-    );
-    const response = await callable({});
-    if (response.data.delivered || response.data.alreadySent) {
-      markLocalWelcomeEmailSent(user.uid);
-    }
-    return response.data;
-  } catch (error: unknown) {
-    const err = error as { code?: string; message?: string };
-    const code = err?.code || '';
-    const rawMsg = err?.message || 'Unable to reach welcome email service.';
+  const run = (async (): Promise<WelcomeEmailResponse> => {
+    let serverFallbackReason: string | null = null;
 
-    if (
-      code === 'functions/not-found' ||
-      code === 'functions/unavailable' ||
-      rawMsg.toLowerCase().includes('failed to fetch') ||
-      rawMsg.toLowerCase().includes('cors')
-    ) {
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch('/api/email/welcome', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          fullName: user.displayName || '',
+          forceRetry: Boolean(options?.forceRetry),
+        }),
+      });
+
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const data = (await res.json()) as WelcomeEmailResponse;
+        if (res.ok && (data.delivered || data.alreadySent)) {
+          markLocalWelcomeEmailSent(user.uid);
+          return data;
+        }
+        if (res.status !== 404) {
+          return data;
+        }
+        serverFallbackReason = data.message || null;
+      }
+    } catch {
+      // Express API unreachable (e.g. static hosting); fall back to Cloud Functions below
+    }
+
+    try {
+      const callable = httpsCallable<Record<string, never>, WelcomeEmailResponse>(
+        functions,
+        CLOUD_FUNCTIONS.SEND_WELCOME_EMAIL
+      );
+      const response = await callable({});
+      if (response.data.delivered || response.data.alreadySent) {
+        markLocalWelcomeEmailSent(user.uid);
+      }
+      return response.data;
+    } catch (error: unknown) {
+      const err = error as { code?: string; message?: string };
+      const code = err?.code || '';
+      const rawMsg = err?.message || 'Unable to reach welcome email service.';
+
+      if (
+        code === 'functions/not-found' ||
+        code === 'functions/unavailable' ||
+        rawMsg.toLowerCase().includes('failed to fetch') ||
+        rawMsg.toLowerCase().includes('cors')
+      ) {
+        return {
+          delivered: false,
+          alreadySent: false,
+          status: 'unconfigured',
+          message:
+            serverFallbackReason ||
+            'Welcome email service is not configured yet. Configure SMTP credentials on the server or deploy Firebase Cloud Functions.',
+        };
+      }
+
+      if (code === 'functions/failed-precondition') {
+        return {
+          delivered: false,
+          alreadySent: false,
+          status: 'unconfigured',
+          message: serverFallbackReason || rawMsg,
+        };
+      }
+
       return {
         delivered: false,
         alreadySent: false,
-        status: 'unconfigured',
-        message:
-          serverFallbackReason ||
-          'Welcome email service is not configured yet. Configure SMTP credentials on the server or deploy Firebase Cloud Functions.',
-      };
-    }
-
-    if (code === 'functions/failed-precondition') {
-      return {
-        delivered: false,
-        alreadySent: false,
-        status: 'unconfigured',
+        status: 'failed',
         message: serverFallbackReason || rawMsg,
       };
     }
+  })();
 
-    return {
-      delivered: false,
-      alreadySent: false,
-      status: 'failed',
-      message: serverFallbackReason || rawMsg,
-    };
+  inFlightWelcomeRequests.set(user.uid, run);
+  try {
+    return await run;
+  } finally {
+    inFlightWelcomeRequests.delete(user.uid);
   }
 }
 

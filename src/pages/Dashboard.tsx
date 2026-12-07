@@ -152,7 +152,9 @@ export const Dashboard: React.FC = () => {
                   ? 'Personalised Welcome Email Delivered'
                   : welcomeEmailFeedback.alreadySent
                     ? 'Welcome Email Already Delivered'
-                    : 'Welcome Email Delivery Requires Backend Setup'}
+                    : welcomeEmailFeedback.status === 'unconfigured'
+                      ? 'Welcome Email Delivery Requires Backend Setup'
+                      : 'Welcome Email Delivery Failed'}
               </p>
               <p className="text-xs mt-1 leading-relaxed">{welcomeEmailFeedback.message}</p>
             </div>
