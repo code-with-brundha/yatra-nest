@@ -251,7 +251,7 @@ export const Contact: React.FC = () => {
 
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-1">
                 <p className="text-xs text-[#525B58]">
-                  Direct SMTP delivery to our travel coordinators.
+                  Direct email delivery to our travel coordinators.
                 </p>
                 <button
                   type="submit"

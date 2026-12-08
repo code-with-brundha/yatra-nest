@@ -316,7 +316,7 @@ export const AdminBookingDetails: React.FC = () => {
         text: `Status moved to Under Review.${
           res.emailResult.delivered || res.emailResult.alreadySent
             ? ' Customer notified by email.'
-            : ` Note: Email delivery failed (${res.emailResult.errorMessage || 'check SMTP'}).`
+            : ` Note: Email delivery failed (${res.emailResult.errorMessage || 'check email service'}).`
         }`,
       });
     } catch (err) {
@@ -567,7 +567,7 @@ export const AdminBookingDetails: React.FC = () => {
         text:
           res.delivered || res.alreadySent
             ? `Email retry succeeded for ${log.eventType}.`
-            : `Email retry failed: ${res.errorMessage || 'SMTP unavailable.'}`,
+            : `Email retry failed: ${res.errorMessage || 'Email service unavailable.'}`,
       });
     } finally {
       setRetryingLogId(null);

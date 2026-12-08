@@ -3,16 +3,14 @@ import { getAuth } from 'firebase-admin/auth';
 import { FieldValue, Timestamp, getFirestore } from 'firebase-admin/firestore';
 import { onCall, HttpsError } from 'firebase-functions/v2/https';
 import { defineSecret } from 'firebase-functions/params';
-import nodemailer from 'nodemailer';
-import { Resend } from 'resend';
 import {
   WELCOME_EMAIL_SUBJECT,
   buildWelcomeEmailHtml,
   buildWelcomeEmailText,
 } from './emailTemplates.js';
+import { getBrevoConfig, sendBrevoEmail } from './brevoClient.js';
 
-const emailPassSecret = defineSecret('EMAIL_PASS');
-const resendApiKeySecret = defineSecret('RESEND_API_KEY');
+const brevoApiKeySecret = defineSecret('BREVO_API_KEY');
 
 const adminApp = getApps().length ? getApp() : initializeApp();
 
@@ -30,7 +28,7 @@ const PROCESSING_LOCK_MS = 2 * 60 * 1000;
 export const sendWelcomeEmail = onCall(
   {
     region: 'us-central1',
-    secrets: [emailPassSecret, resendApiKeySecret],
+    secrets: [brevoApiKeySecret],
     cors: true,
   },
   async (request) => {
@@ -50,25 +48,14 @@ export const sendWelcomeEmail = onCall(
       );
     }
 
-    const smtpHost = (process.env.EMAIL_HOST || '').trim();
-    const smtpUser = (process.env.EMAIL_USER || '').trim();
-    const smtpPort = Number(process.env.EMAIL_PORT || 465);
-    const rawSmtpPass = (emailPassSecret.value() || '').trim();
-    const smtpPass = smtpHost.includes('gmail.com')
-      ? rawSmtpPass.replace(/\s+/g, '')
-      : rawSmtpPass;
-
-    const resendApiKey = resendApiKeySecret.value();
-    const senderAddress = (process.env.MAIL_FROM_ADDRESS || '').trim();
+    const brevoApiKey = (brevoApiKeySecret.value() || '').trim();
+    const brevoConfig = getBrevoConfig(brevoApiKey);
     const appUrl = (process.env.APP_URL || 'https://yatranest-7e0c5.web.app').trim();
 
-    const useSmtp = Boolean(smtpHost && smtpUser && smtpPass);
-    const useResend = Boolean(resendApiKey && senderAddress);
-
-    if (!useSmtp && !useResend) {
+    if (!brevoConfig) {
       throw new HttpsError(
         'failed-precondition',
-        'Email delivery is not configured. Set SMTP (EMAIL_HOST, EMAIL_USER, EMAIL_PASS) or Resend credentials.'
+        'Email delivery is not configured. Set BREVO_API_KEY and EMAIL_FROM.'
       );
     }
 
@@ -99,7 +86,7 @@ export const sendWelcomeEmail = onCall(
       if (welcomeSnap.exists) {
         const record = welcomeSnap.data();
         if (record.status === 'sent') {
-          return { action: 'already_sent', fullName, resendMessageId: record.resendMessageId };
+          return { action: 'already_sent', fullName, messageId: record.resendMessageId };
         }
 
         if (record.status === 'processing' && record.claimedAt instanceof Timestamp) {
@@ -137,7 +124,7 @@ export const sendWelcomeEmail = onCall(
         alreadySent: true,
         status: 'already_sent',
         message: 'Welcome email was already delivered to your verified email address.',
-        resendMessageId: claimResult.resendMessageId,
+        messageId: claimResult.messageId,
       };
     }
 
@@ -160,37 +147,14 @@ export const sendWelcomeEmail = onCall(
         appUrl,
       });
 
-      let deliveryId = 'delivered';
-
-      if (useSmtp) {
-        const transporter = nodemailer.createTransport({
-          host: smtpHost,
-          port: Number.isFinite(smtpPort) && smtpPort > 0 ? smtpPort : 465,
-          secure: smtpPort === 465,
-          auth: { user: smtpUser, pass: smtpPass },
-        });
-        const info = await transporter.sendMail({
-          from: `YatraNest <${smtpUser}>`,
-          to: recipientEmail,
-          subject: WELCOME_EMAIL_SUBJECT,
-          html,
-          text,
-        });
-        deliveryId = info.messageId || 'smtp-delivered';
-      } else {
-        const resend = new Resend(resendApiKey);
-        const { data, error } = await resend.emails.send({
-          from: senderAddress,
-          to: [recipientEmail],
-          subject: WELCOME_EMAIL_SUBJECT,
-          html,
-          text,
-        });
-        if (error) {
-          throw new Error(error.message || 'Resend API returned an error.');
-        }
-        deliveryId = data?.id || 'delivered';
-      }
+      const info = await sendBrevoEmail({
+        apiKey: brevoConfig.apiKey,
+        to: { email: recipientEmail, name: claimResult.fullName },
+        subject: WELCOME_EMAIL_SUBJECT,
+        html,
+        text,
+      });
+      const deliveryId = info.messageId;
 
       await Promise.all([
         welcomeRecordRef.update({
@@ -219,7 +183,7 @@ export const sendWelcomeEmail = onCall(
         alreadySent: false,
         status: 'sent',
         message: `Your personalised welcome email has been sent to ${recipientEmail}.`,
-        resendMessageId: deliveryId,
+        messageId: deliveryId,
       };
     } catch (sendError) {
       const safeErrorMsg =

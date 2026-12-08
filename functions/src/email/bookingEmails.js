@@ -2,11 +2,9 @@ import { getApps, getApp, initializeApp } from 'firebase-admin/app';
 import { FieldValue, getFirestore } from 'firebase-admin/firestore';
 import { onCall, HttpsError } from 'firebase-functions/v2/https';
 import { defineSecret } from 'firebase-functions/params';
-import nodemailer from 'nodemailer';
-import { Resend } from 'resend';
+import { getBrevoConfig, sendBrevoEmail } from './brevoClient.js';
 
-const emailPassSecret = defineSecret('EMAIL_PASS');
-const resendApiKeySecret = defineSecret('RESEND_API_KEY');
+const brevoApiKeySecret = defineSecret('BREVO_API_KEY');
 
 const adminApp = getApps().length ? getApp() : initializeApp();
 
@@ -123,7 +121,7 @@ function buildEventContent({
 export const sendBookingNotificationEmail = onCall(
   {
     region: 'us-central1',
-    secrets: [emailPassSecret, resendApiKeySecret],
+    secrets: [brevoApiKeySecret],
     cors: true,
   },
   async (request) => {
@@ -182,27 +180,16 @@ export const sendBookingNotificationEmail = onCall(
       };
     }
 
-    const smtpHost = (process.env.EMAIL_HOST || '').trim();
-    const smtpUser = (process.env.EMAIL_USER || '').trim();
-    const smtpPort = Number(process.env.EMAIL_PORT || 465);
-    const rawSmtpPass = (emailPassSecret.value() || '').trim();
-    const smtpPass = smtpHost.includes('gmail.com')
-      ? rawSmtpPass.replace(/\s+/g, '')
-      : rawSmtpPass;
-
-    const resendApiKey = resendApiKeySecret.value();
-    const senderAddress = (process.env.MAIL_FROM_ADDRESS || '').trim();
+    const brevoApiKey = (brevoApiKeySecret.value() || '').trim();
+    const brevoConfig = getBrevoConfig(brevoApiKey);
     const appUrl = (process.env.APP_URL || 'https://yatranest-7e0c5.web.app').replace(/\/$/, '');
 
-    const useSmtp = Boolean(smtpHost && smtpUser && smtpPass);
-    const useResend = Boolean(resendApiKey && senderAddress);
-
-    if (!useSmtp && !useResend) {
-      throw new HttpsError('failed-precondition', 'Email service is not configured.');
+    if (!brevoConfig) {
+      throw new HttpsError('failed-precondition', 'Brevo email service is not configured.');
     }
 
     const isToAdmin = ADMIN_RECIPIENT_EVENTS.has(eventType);
-    const recipientEmail = isToAdmin ? smtpUser || senderAddress : booking.customerEmail;
+    const recipientEmail = isToAdmin ? brevoConfig.fromEmail : booking.customerEmail;
 
     const ctaUrl = isToAdmin
       ? `${appUrl}/admin/bookings/${bookingId}`
@@ -224,34 +211,18 @@ export const sendBookingNotificationEmail = onCall(
     const attempts = (existingLog.exists ? Number(existingLog.data()?.attempts) || 0 : 0) + 1;
 
     try {
-      let messageId = 'delivered';
-      if (useSmtp) {
-        const transporter = nodemailer.createTransport({
-          host: smtpHost,
-          port: Number.isFinite(smtpPort) && smtpPort > 0 ? smtpPort : 465,
-          secure: smtpPort === 465,
-          auth: { user: smtpUser, pass: smtpPass },
-        });
-        const info = await transporter.sendMail({
-          from: `YatraNest <${smtpUser}>`,
-          to: recipientEmail,
-          subject: content.subject,
-          html: content.html,
-          text: content.text,
-        });
-        messageId = info.messageId || 'smtp-delivered';
-      } else {
-        const resend = new Resend(resendApiKey);
-        const { data: resData, error } = await resend.emails.send({
-          from: senderAddress,
-          to: [recipientEmail],
-          subject: content.subject,
-          html: content.html,
-          text: content.text,
-        });
-        if (error) throw new Error(error.message || 'Resend failed');
-        messageId = resData?.id || 'delivered';
-      }
+      const info = await sendBrevoEmail({
+        apiKey: brevoConfig.apiKey,
+        to: {
+          email: recipientEmail,
+          name: isToAdmin ? 'YatraNest Coordinator' : booking.customerName,
+        },
+        replyTo: isToAdmin && booking.customerEmail ? booking.customerEmail : undefined,
+        subject: content.subject,
+        html: content.html,
+        text: content.text,
+      });
+      const messageId = info.messageId;
 
       await logRef.set(
         {

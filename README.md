@@ -26,7 +26,7 @@
 ## Tech Stack
 
 - **Frontend**: React 19, TypeScript, Vite, Tailwind CSS v4, React Router, Lucide Icons, Google Maps (`@vis.gl/react-google-maps`), Vite PWA
-- **Backend (`server.ts`)**: Node.js 22, Express, Nodemailer (with HTTPS API fallback via Brevo / Resend), `@google/genai`, Firebase Admin Auth verification
+- **Backend (`server.ts`)**: Node.js 22, Express, Brevo Transactional Email API (`server/brevoEmailService.ts`), `@google/genai`, Firebase Admin Auth verification
 - **Database & Auth**: Firebase Authentication & Cloud Firestore with strict role- and ownership-based security rules (`firestore.rules`)
 
 ---
@@ -68,8 +68,7 @@ Keep all private server credentials exclusively in your local `.env` (ignored by
 | `NODE_ENV` | Server | `production` in deployed environments |
 | `APP_URL` / `VITE_APP_URL` | Server / Build | Public HTTPS URL of your deployed app |
 | `GEMINI_API_KEY` | Server only | Powers `/api/ai/travel-assistant` |
-| `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_USER`, `EMAIL_PASS` | Server only | SMTP email dispatch (e.g. Gmail App Password) |
-| `RESEND_API_KEY` / `BREVO_API_KEY` / `EMAIL_FROM` | Server only | Optional HTTPS (port 443) email fallback when outbound SMTP is restricted |
+| `BREVO_API_KEY`, `EMAIL_FROM`, `EMAIL_FROM_NAME` | Server only | Brevo REST API (`https://api.brevo.com/v3/smtp/email`) transactional email dispatch |
 | `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | Server only | Razorpay order creation, payment verification, and refunds |
 | `VITE_GOOGLE_MAPS_API_KEY` | Browser (scoped) | Interactive destination maps (restrict by HTTP referrer in Google Cloud) |
 | `VITE_WHATSAPP_BUSINESS_PHONE` | Browser (optional) | Optional WhatsApp concierge quick link (`91XXXXXXXXXX`) |
@@ -81,4 +80,4 @@ Keep all private server credentials exclusively in your local `.env` (ignored by
 - **`render.yaml` & `.node-version`**: Preconfigured for Node 22 (`npm install && npm run build`, start `npm start`, health check `/api/health`).
 - **Firebase Authorized Domains**: Add your deployed domain (e.g. `your-app.onrender.com`) under **Firebase Console -> Authentication -> Settings -> Authorized domains**.
 - **Catalog Seeding & Admin Access**: Grant admin access by setting `role: "admin"` on your verified user document in Cloud Firestore (`users/<uid>`), then visit `/admin/destinations` to seed Karnataka and Pan-India destinations.
-- **Email on Free Hosts**: Some free hosting tiers block outbound SMTP ports (`465`/`587`); configure `BREVO_API_KEY` or `RESEND_API_KEY` in your host's environment variables for reliable HTTPS email delivery (`/api/email/status`).
+- **Transactional Emails (Brevo)**: Set `BREVO_API_KEY`, a verified `EMAIL_FROM`, and `EMAIL_FROM_NAME=YatraNest` in Render's Environment settings. All welcome, enquiry, booking, payment, and support emails use HTTPS port `443` via Brevo's API (`/api/email/status`, plus admin-only verification via `POST /api/admin/email/test`).

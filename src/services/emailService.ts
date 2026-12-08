@@ -126,7 +126,7 @@ export async function triggerWelcomeEmail(options?: {
           status: 'unconfigured',
           message:
             serverFallbackReason ||
-            'Welcome email service is not configured yet. Configure SMTP credentials on the server or deploy Firebase Cloud Functions.',
+            'Welcome email service is not configured yet. Configure Brevo credentials (BREVO_API_KEY, EMAIL_FROM) on the server or deploy Firebase Cloud Functions.',
         };
       }
 
